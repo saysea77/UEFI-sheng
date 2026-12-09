@@ -152,6 +152,8 @@ ShengBcbReboot (IN CONST CHAR8 *Command)
      * and enters Fastboot cleanly in 4s via PMK8550 SDAM0 0x71:0x48 mode-bootloader (2)
      * + ClearDloadAndSdi + cold PSCI_SYSTEM_RESET (identical to Linux /bin/rebootbl). */
     ShengSetPmicRebootReason (BR_REBOOT_BOOTLOADER);
+  } else if (SharkyStrCaseEq (Command, "boot-recovery")) {
+    ShengSetPmicRebootReason (BR_REBOOT_RECOVERY);
   } else {
     ShengSetPmicRebootReason (BR_REBOOT_NORMAL);
   }
@@ -1002,7 +1004,8 @@ ShengPollKey (OUT EFI_INPUT_KEY *Key)
 typedef enum {
   SharkyActionEfi      = 0,
   SharkyActionHyperOs  = 1,
-  SharkyActionFastboot = 2
+  SharkyActionFastboot = 2,
+  SharkyActionRecovery = 3
 } SHARKY_ENTRY_ACTION;
 
 typedef struct {
@@ -1496,12 +1499,12 @@ ShengTryBootFromAllFs (VOID)
 
   SHARKY_MENU_ITEM Items[SHARKY_MENU_MAX_ITEMS];
   UINT32 ItemCount = 0U;
-  /* Reserve 2 slots at the end for HyperOS/Android + Fastboot if present */
+  /* Reserve 3 slots at the end for HyperOS/Android + Recovery + Fastboot */
   SHARKY_SWITCH_DECISION AndroidDec = SharkySwitchNoAction;
   UINT32 AndroidOsVer = 0U;
   ShengProbeAndroidSlot (&AndroidDec, &AndroidOsVer);
   BOOLEAN HasAndroid = (AndroidDec != SharkySwitchNoAction);
-  UINT32  MaxEfiItems = SHARKY_MENU_MAX_ITEMS - (HasAndroid ? 2U : 1U);
+  UINT32  MaxEfiItems = SHARKY_MENU_MAX_ITEMS - (HasAndroid ? 3U : 2U);
 
   BOOLEAN HasWin11 = FALSE;
   BOOLEAN HasWinPe = FALSE;
@@ -1709,6 +1712,14 @@ ShengTryBootFromAllFs (VOID)
     }
   }
 
+  /* Always provide Recovery entry (misc BCB "boot-recovery" + PMK8550 SDAM0=1) */
+  if (ItemCount < SHARKY_MENU_MAX_ITEMS) {
+    SHARKY_MENU_ITEM *It = &Items[ItemCount++];
+    ZeroMem (It, sizeof (*It));
+    It->Action = SharkyActionRecovery;
+    SharkyCopyLabel (It->Label, sizeof (It->Label), "Recovery");
+  }
+
   /* Always provide safe Fastboot entry (misc BCB "bootonce-bootloader") */
   if (ItemCount < SHARKY_MENU_MAX_ITEMS) {
     SHARKY_MENU_ITEM *It = &Items[ItemCount++];
@@ -1737,6 +1748,11 @@ ShengTryBootFromAllFs (VOID)
     if (Handles != NULL) { FreePool (Handles); }
     ShengBootHyperOs ();
     return;
+  }
+  if (Chosen->Action == SharkyActionRecovery) {
+    if (Handles != NULL) { FreePool (Handles); }
+    ShengBcbReboot ("boot-recovery");
+    for (;;) { gBS->Stall (1000000); }
   }
   if (Chosen->Action == SharkyActionFastboot) {
     if (Handles != NULL) { FreePool (Handles); }

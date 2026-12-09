@@ -339,7 +339,7 @@ static inline void
 SharkyInitBootCfg (SHARKY_BOOT_CFG *Cfg)
 {
   if (Cfg == NULL) { return; }
-  Cfg->TimeoutSec = 5u;
+  Cfg->TimeoutSec = 0u; /* No countdown by default */
   Cfg->HasTimeout = 0u;
   Cfg->DefaultMatch[0] = '\0';
   Cfg->WindowsLabel[0] = '\0';
