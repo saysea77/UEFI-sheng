@@ -153,6 +153,23 @@ ShengBcbReboot (IN CONST CHAR8 *Command)
      * + ClearDloadAndSdi + cold PSCI_SYSTEM_RESET (identical to Linux /bin/rebootbl). */
     ShengSetPmicRebootReason (BR_REBOOT_BOOTLOADER);
   } else if (SharkyStrCaseEq (Command, "boot-recovery")) {
+    /* GKI v4 recovery_a has KERNEL_SZ=0 and boots with boot_a's kernel;
+     * write one-shot SDAM2 "SHKY" magic so BootShim.Dualboot.S chains to the Linux kernel
+     * (and clears "SHKY" immediately so rebooting from Recovery returns to Sharky Boot Menu). */
+    struct br_arbiter Arbiter = {
+      (volatile uint32_t *)(UINTN)0x0C400000ULL,
+      (volatile uint32_t *)(UINTN)0x0C42D000ULL,
+      0
+    };
+    struct br_found Found;
+    if (br_find_ppid (&Arbiter, BR_SDAM2_PPID, &Found) == 0 && Found.owner == Arbiter.ee) {
+      uint32_t After = 0;
+      (VOID)br_set_dualboot_magic (
+              (volatile uint32_t *)(UINTN)0x0C440000ULL,
+              (volatile uint32_t *)(UINTN)0x0C500000ULL,
+              &Arbiter, Found.apid, BR_DUALBOOT_MAGIC, &After
+              );
+    }
     ShengSetPmicRebootReason (BR_REBOOT_RECOVERY);
   } else {
     ShengSetPmicRebootReason (BR_REBOOT_NORMAL);
