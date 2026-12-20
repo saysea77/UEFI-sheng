@@ -1022,8 +1022,69 @@ typedef enum {
   SharkyActionEfi      = 0,
   SharkyActionHyperOs  = 1,
   SharkyActionFastboot = 2,
-  SharkyActionRecovery = 3
+  SharkyActionRecovery = 3,
+  SharkyActionMacOs    = 4
 } SHARKY_ENTRY_ACTION;
+
+/* Detect whether the GPT "linux" partition (macOS UniXNU root) exists on any 4K UFS LUN. */
+STATIC BOOLEAN
+ShengProbeMacOsSlot (VOID)
+{
+  UINTN       HandleCount = 0;
+  EFI_HANDLE *Handles = NULL;
+  BOOLEAN     Found = FALSE;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles)) ||
+      Handles == NULL || HandleCount == 0) {
+    return FALSE;
+  }
+  UINTN  EntriesBufSz = (UINTN)SHARKY_GPT_MAX_ENTRIES * (UINTN)SHARKY_GPT_ENTRY_SIZE;
+  UINT8 *PrimHdr = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+  UINT8 *Entries = AllocateZeroPool (EntriesBufSz);
+  if (PrimHdr != NULL && Entries != NULL) {
+    for (UINTN I = 0; I < HandleCount && !Found; I++) {
+      EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+          BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+          BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
+          BlkIo->Media->LastBlock < 32ULL) {
+        continue;
+      }
+      if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
+        continue;
+      }
+      UINT32 Hsz = 0, Npe = 0;
+      UINT64 AltLba = 0, Pelba = 0;
+      if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
+        continue;
+      }
+      UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
+      UINTN  EntryBytes  = (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE);
+      if (Pelba < 2ULL || Pelba + EntryBlocks > BlkIo->Media->LastBlock || EntryBytes > EntriesBufSz) {
+        continue;
+      }
+      if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries))) {
+        continue;
+      }
+      for (UINT32 E = 0; E < Npe; E++) {
+        const UINT8 *Ent = Entries + (UINTN)E * SHARKY_GPT_ENTRY_SIZE;
+        /* UTF-16LE partition name starts at offset 56: check exact "linux\0" */
+        if (Ent[56] == 'l' && Ent[57] == 0 &&
+            Ent[58] == 'i' && Ent[59] == 0 &&
+            Ent[60] == 'n' && Ent[61] == 0 &&
+            Ent[62] == 'u' && Ent[63] == 0 &&
+            Ent[64] == 'x' && Ent[65] == 0 &&
+            Ent[66] == 0   && Ent[67] == 0) {
+          Found = TRUE;
+          break;
+        }
+      }
+    }
+  }
+  if (PrimHdr != NULL) { FreePool (PrimHdr); }
+  if (Entries != NULL) { FreePool (Entries); }
+  FreePool (Handles);
+  return Found;
+}
 
 typedef struct {
   SHARKY_ENTRY_ACTION Action;
@@ -1521,7 +1582,9 @@ ShengTryBootFromAllFs (VOID)
   UINT32 AndroidOsVer = 0U;
   ShengProbeAndroidSlot (&AndroidDec, &AndroidOsVer);
   BOOLEAN HasAndroid = (AndroidDec != SharkySwitchNoAction);
-  UINT32  MaxEfiItems = SHARKY_MENU_MAX_ITEMS - (HasAndroid ? 3U : 2U);
+  BOOLEAN HasMacOs   = ShengProbeMacOsSlot ();
+  UINT32  ReservedSlots = 2U + (HasAndroid ? 1U : 0U) + (HasMacOs ? 1U : 0U);
+  UINT32  MaxEfiItems = (SHARKY_MENU_MAX_ITEMS > ReservedSlots) ? (SHARKY_MENU_MAX_ITEMS - ReservedSlots) : 0U;
 
   BOOLEAN HasWin11 = FALSE;
   BOOLEAN HasWinPe = FALSE;
@@ -1737,6 +1800,14 @@ ShengTryBootFromAllFs (VOID)
     SharkyCopyLabel (It->Label, sizeof (It->Label), "Recovery");
   }
 
+  /* Add macOS UniXNU entry (switches active slot to B and reboots into uefi-sheng) */
+  if (HasMacOs && ItemCount < SHARKY_MENU_MAX_ITEMS) {
+    SHARKY_MENU_ITEM *It = &Items[ItemCount++];
+    ZeroMem (It, sizeof (*It));
+    It->Action = SharkyActionMacOs;
+    SharkyCopyLabel (It->Label, sizeof (It->Label), "macOS 27.3");
+  }
+
   /* Always provide safe Fastboot entry (misc BCB "bootonce-bootloader") */
   if (ItemCount < SHARKY_MENU_MAX_ITEMS) {
     SHARKY_MENU_ITEM *It = &Items[ItemCount++];
@@ -1769,6 +1840,17 @@ ShengTryBootFromAllFs (VOID)
   if (Chosen->Action == SharkyActionRecovery) {
     if (Handles != NULL) { FreePool (Handles); }
     ShengBcbReboot ("boot-recovery");
+    for (;;) { gBS->Stall (1000000); }
+  }
+  if (Chosen->Action == SharkyActionMacOs) {
+    UINTN       BlkCount = 0;
+    EFI_HANDLE *BlkHandles = NULL;
+    if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &BlkCount, &BlkHandles))) {
+      ShengSwitchActiveSlotAllLuns (BlkHandles, BlkCount, SharkySlotB);
+      FreePool (BlkHandles);
+    }
+    if (Handles != NULL) { FreePool (Handles); }
+    ShengBcbReboot ("");
     for (;;) { gBS->Stall (1000000); }
   }
   if (Chosen->Action == SharkyActionFastboot) {
