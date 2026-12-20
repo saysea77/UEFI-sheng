@@ -1792,20 +1792,20 @@ ShengTryBootFromAllFs (VOID)
     }
   }
 
-  /* Always provide Recovery entry (misc BCB "boot-recovery" + PMK8550 SDAM0=1) */
+/* Add macOS UniXNU entry before Recovery/Fastboot so all OSes appear first */
+  if (HasMacOs && ItemCount < SHARKY_MENU_MAX_ITEMS) {
+    SHARKY_MENU_ITEM *It = &Items[ItemCount++];
+    ZeroMem (It, sizeof (*It));
+    It->Action = SharkyActionMacOs;
+    SharkyCopyLabel (It->Label, sizeof (It->Label), "MAC OS");
+  }
+
+  /* Always provide Recovery entry after all OS entries (misc BCB "boot-recovery" + PMK8550 SDAM0=1) */
   if (ItemCount < SHARKY_MENU_MAX_ITEMS) {
     SHARKY_MENU_ITEM *It = &Items[ItemCount++];
     ZeroMem (It, sizeof (*It));
     It->Action = SharkyActionRecovery;
     SharkyCopyLabel (It->Label, sizeof (It->Label), "Recovery");
-  }
-
-  /* Add macOS UniXNU entry (switches active slot to B and reboots into uefi-sheng) */
-  if (HasMacOs && ItemCount < SHARKY_MENU_MAX_ITEMS) {
-    SHARKY_MENU_ITEM *It = &Items[ItemCount++];
-    ZeroMem (It, sizeof (*It));
-    It->Action = SharkyActionMacOs;
-    SharkyCopyLabel (It->Label, sizeof (It->Label), "macOS 27.3");
   }
 
   /* Always provide safe Fastboot entry (misc BCB "bootonce-bootloader") */
