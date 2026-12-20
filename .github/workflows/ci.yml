@@ -107,7 +107,7 @@ jobs:
               + "};"
           )
           pat = re.compile(
-              r"/\*.*?\*/\s*static const sharky_u32 gSharkyTitleRowOff\[\d+\] = \{.*?\};\s*"
+              r"/\*[^*]*Sharky Boot Menu[^*]*\*/\s*static const sharky_u32 gSharkyTitleRowOff\[\d+\] = \{.*?\};\s*"
               r"static const sharky_u8 gSharkyTitleData\[\d+\] = \{.*?\};\s*"
               r"static const SHARKY_GLYPH_RUN gSharkyGlyphTitle = \{.*?\};",
               re.S,
