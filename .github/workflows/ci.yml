@@ -21,7 +21,105 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             acpica-tools build-essential uuid-dev python3-pip python3-venv \
             clang lld llvm nasm gcc-aarch64-linux-gnu git mkbootimg \
-            mono-devel dosfstools mtools
+            mono-devel dosfstools mtools fonts-noto-cjk python3-pil
+
+      - name: Render Chinese title (系统选择) into SharkyBootMenuFont.h
+        run: |
+          python3 - << 'PY'
+          import re, subprocess
+          from pathlib import Path
+          from PIL import Image, ImageDraw, ImageFont
+
+          out = subprocess.check_output(
+              ["fc-match", "-f", "%{file}", "Noto Sans CJK SC:style=Bold"], text=True
+          ).strip()
+          print("Using CJK font:", out)
+          font = ImageFont.truetype(out, 112)
+          text = "系统选择"
+          pad = 32
+          canvas = Image.new("L", (1200, 260), 0)
+          draw = ImageDraw.Draw(canvas)
+          draw.text((pad, pad), text, fill=255, font=font)
+          nz = canvas.getbbox()
+          assert nz is not None
+          crop = canvas.crop(nz)
+          w, h = crop.size
+          cap_y256 = (h * 256) // 2
+
+          def rle_encode_row(row: bytes) -> bytes:
+              res = bytearray()
+              n = len(row)
+              i = 0
+              while i < n:
+                  v = row[i]
+                  j = i + 1
+                  while j < n and row[j] == v and (j - i) < 128:
+                      j += 1
+                  rl = j - i
+                  if rl >= 3:
+                      res.append(0x80 | (rl - 1))
+                      res.append(v)
+                      i = j
+                  else:
+                      s = i
+                      i += rl
+                      while i < n and (i - s) < 128:
+                          k = i + 1
+                          while k < n and row[k] == row[i] and (k - i) < 3:
+                              k += 1
+                          if (k - i) >= 3:
+                              break
+                          i += 1
+                      res.append((i - s) - 1)
+                      res.extend(row[s:i])
+              return bytes(res)
+
+          row_offs = []
+          blob = bytearray()
+          raw = crop.tobytes()
+          for y in range(h):
+              row_offs.append(len(blob))
+              blob.extend(rle_encode_row(raw[y * w:(y + 1) * w]))
+
+          def fmt_u32(name, vals):
+              lines = [f"static const sharky_u32 {name}[{len(vals)}] = {{"]
+              for i in range(0, len(vals), 12):
+                  lines.append("  " + ", ".join(f"{v}u" for v in vals[i:i+12]) + ",")
+              lines.append("};")
+              return "\n".join(lines)
+
+          def fmt_u8(name, data):
+              lines = [f"static const sharky_u8 {name}[{len(data)}] = {{"]
+              for i in range(0, len(data), 16):
+                  lines.append("  " + ", ".join(f"0x{b:02X}u" for b in data[i:i+16]) + ",")
+              lines.append("};")
+              return "\n".join(lines)
+
+          hdr = Path("winuefi/Include/SharkyBootMenuFont.h")
+          txt = hdr.read_text(encoding="utf-8")
+          new_block = (
+              '/* Title: "系统选择" (Noto Sans CJK SC Bold) */\n'
+              + fmt_u32("gSharkyTitleRowOff", row_offs) + "\n"
+              + fmt_u8("gSharkyTitleData", bytes(blob)) + "\n"
+              + "static const SHARKY_GLYPH_RUN gSharkyGlyphTitle = {\n"
+              + f"  {w}u, {h}u, {cap_y256}, {len(blob)}u,\n"
+              + "  gSharkyTitleRowOff, gSharkyTitleData\n"
+              + "};"
+          )
+          pat = re.compile(
+              r"/\*.*?\*/\s*static const sharky_u32 gSharkyTitleRowOff\[\d+\] = \{.*?\};\s*"
+              r"static const sharky_u8 gSharkyTitleData\[\d+\] = \{.*?\};\s*"
+              r"static const SHARKY_GLYPH_RUN gSharkyGlyphTitle = \{.*?\};",
+              re.S,
+          )
+          assert pat.search(txt), "Title block regex did not match!"
+          txt = pat.sub(new_block, txt, count=1)
+          m = re.search(r"#define SHARKY_FONT_MAX_RUN_WIDTH\s+(\d+)u", txt)
+          if m and w > int(m.group(1)):
+              txt = txt.replace(m.group(0), f"#define SHARKY_FONT_MAX_RUN_WIDTH  {w}u", 1)
+          hdr.write_text(txt, encoding="utf-8")
+          print(f"Replaced title with 系统选择: {w}x{h} rle={len(blob)}B")
+          PY
 
       - name: Verify Sheng ACPI SSDT & Host Unit Tests (ASan+UBSan)
         run: |
