@@ -398,9 +398,21 @@ ShengPresentMenu (
                    );
     }
   } else {
-    UINT8 *StartAddr = (UINT8 *)(Fb->Pixels + (UINTN)Y0 * (UINTN)Fb->Stride);
-    UINTN  FlushBytes = (UINTN)H * (UINTN)Fb->Stride * sizeof (UINT32);
-    WriteBackDataCacheRange (StartAddr, FlushBytes);
+    UINT32 *HwFb = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
+    if (HwFb != NULL && Fb->Pixels != HwFb) {
+      UINTN RowBytes = (UINTN)W * sizeof (UINT32);
+      for (INT32 Row = 0; Row < H; Row++) {
+        UINTN Off = (UINTN)(Y0 + Row) * (UINTN)Fb->Stride + (UINTN)X0;
+        CopyMem (HwFb + Off, Fb->Pixels + Off, RowBytes);
+      }
+      UINT8 *StartAddr = (UINT8 *)(HwFb + (UINTN)Y0 * (UINTN)Fb->Stride);
+      UINTN  FlushBytes = (UINTN)H * (UINTN)Fb->Stride * sizeof (UINT32);
+      WriteBackDataCacheRange (StartAddr, FlushBytes);
+    } else {
+      UINT8 *StartAddr = (UINT8 *)(Fb->Pixels + (UINTN)Y0 * (UINTN)Fb->Stride);
+      UINTN  FlushBytes = (UINTN)H * (UINTN)Fb->Stride * sizeof (UINT32);
+      WriteBackDataCacheRange (StartAddr, FlushBytes);
+    }
   }
 }
 
@@ -1395,7 +1407,9 @@ ShengShowDynamicBootMenu (
     }
 
     if (DirectOk) {
-      Fb.Pixels = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
+      /* Offscreen RAM back-buffer eliminates flicker by never drawing partial frames into scanout FB */
+      BltBuf = AllocatePool ((UINTN)Height * (UINTN)Stride * sizeof (UINT32));
+      Fb.Pixels = (BltBuf != NULL) ? BltBuf : (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
       Fb.Width  = Width;
       Fb.Height = Height;
       Fb.Stride = Stride;
@@ -1436,7 +1450,8 @@ ShengShowDynamicBootMenu (
   for (;;) {
     EFI_INPUT_KEY Key;
     if (ShengPollKey (&Key)) {
-      BOOLEAN NeedRedraw = FALSE;
+      UINT32  PrevSelected = Selected;
+      BOOLEAN NeedRedraw   = FALSE;
       if (Countdown) {
         Countdown  = FALSE;
         NeedRedraw = TRUE;
@@ -1453,8 +1468,17 @@ ShengShowDynamicBootMenu (
 
       if (NeedRedraw) {
         if (UseGop) {
-          SharkyMenuRenderCards (&Fb, &Layout, Selected, 0U);
-          ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.CardsBounds);
+          /* Redraw ONLY the deselected and newly selected cards offscreen, then copy atomically */
+          if (PrevSelected != Selected) {
+            SHARKY_RECT RPrev = Layout.CardRect[PrevSelected];
+            RPrev.X -= 2; RPrev.Y -= 2; RPrev.W += 4; RPrev.H += 4;
+            SharkyMenuRenderCard (&Fb, &Layout, PrevSelected, 0U, 0U);
+            ShengPresentMenu (Gop, &Fb, UseBltOnly, &RPrev);
+          }
+          SHARKY_RECT RSel = Layout.CardRect[Selected];
+          RSel.X -= 2; RSel.Y -= 2; RSel.W += 4; RSel.H += 4;
+          SharkyMenuRenderCard (&Fb, &Layout, Selected, 1U, 0U);
+          ShengPresentMenu (Gop, &Fb, UseBltOnly, &RSel);
         } else if (gST != NULL && gST->ConOut != NULL) {
           gST->ConOut->ClearScreen (gST->ConOut);
           Print (L"\r\n  Sharky Boot Menu\r\n\r\n");

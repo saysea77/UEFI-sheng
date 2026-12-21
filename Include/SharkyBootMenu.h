@@ -20,6 +20,7 @@
 #define SHARKY_BOOT_MENU_H
 
 #include "SharkyBootMenuFont.h"
+#include "SharkyBootMenuIcons.h"
 
 #define SHARKY_MENU_ITEM_COUNT  2u  /* Legacy default count */
 #define SHARKY_MENU_MAX_ITEMS   6u  /* Dynamic multi-OS capacity (1..6 cards) */
@@ -889,7 +890,90 @@ SharkyDrawAaCircle (
   }
 }
 
-/* Draw crisp Apple-style vector rounded squircle icon centered at (IcCx, IcCy). */
+/* Decode one row (0..Sprite->Height-1) of a (cnt, pal_idx, alpha) RLE sprite into OutRgb/OutA. */
+static inline void
+SharkyDecodeSpriteRow (
+  const SHARKY_ICON_SPRITE *S,
+  sharky_u32                TargetRow,
+  sharky_u32               *OutRgb,
+  sharky_u8                *OutA
+  )
+{
+  sharky_u32 W = S->Width;
+  sharky_u32 TargetStart = TargetRow * W;
+  sharky_u32 TargetEnd   = TargetStart + W;
+  for (sharky_u32 i = 0u; i < W; i++) { OutRgb[i] = 0u; OutA[i] = 0u; }
+
+  sharky_u32 PixIdx = 0u;
+  sharky_u32 Pos = 0u;
+  while (Pos + 2u < S->DataSize && PixIdx < TargetEnd) {
+    sharky_u32 Cnt   = S->Data[Pos++];
+    sharky_u32 PalIx = S->Data[Pos++];
+    sharky_u8  Alpha = S->Data[Pos++];
+    sharky_u32 RunEnd = PixIdx + Cnt;
+    if (RunEnd > TargetStart) {
+      sharky_u32 Rgb = (PalIx < S->PalCount) ? S->Palette[PalIx] : 0u;
+      sharky_u32 S0 = (PixIdx > TargetStart) ? PixIdx : TargetStart;
+      sharky_u32 S1 = (RunEnd < TargetEnd)   ? RunEnd : TargetEnd;
+      for (sharky_u32 k = S0; k < S1; k++) {
+        OutRgb[k - TargetStart] = Rgb;
+        OutA[k - TargetStart]   = Alpha;
+      }
+    }
+    PixIdx = RunEnd;
+  }
+}
+
+/* Draw a custom RLE-indexed RGBA icon sprite centered at (IcCx, IcCy) scaled to Size x Size.
+ * Uses only ~1.6 KB stack, zero heap, zero float, bilinear-like alpha smoothing. */
+static inline void
+SharkyDrawIconSprite (
+  const SHARKY_FB          *Fb,
+  const SHARKY_ICON_SPRITE *S,
+  sharky_i32                IcCx,
+  sharky_i32                IcCy,
+  sharky_i32                Size
+  )
+{
+  if (Fb == NULL || Fb->Pixels == NULL || S == NULL || S->Width == 0u || S->Height == 0u || S->Width > 160u || Size <= 0) {
+    return;
+  }
+  sharky_i32 DstX = IcCx - Size / 2;
+  sharky_i32 DstY = IcCy - Size / 2;
+  sharky_i32 Dy0 = (DstY < 0) ? -DstY : 0;
+  sharky_i32 Dy1 = Size;
+  if (DstY + Dy1 > (sharky_i32)Fb->Height) { Dy1 = (sharky_i32)Fb->Height - DstY; }
+  sharky_i32 Dx0 = (DstX < 0) ? -DstX : 0;
+  sharky_i32 Dx1 = Size;
+  if (DstX + Dx1 > (sharky_i32)Fb->Width) { Dx1 = (sharky_i32)Fb->Width - DstX; }
+  if (Dx0 >= Dx1 || Dy0 >= Dy1) { return; }
+
+  sharky_u32 RowRgb[160];
+  sharky_u8  RowA[160];
+  sharky_u32 CachedRow = 0xFFFFFFFFu;
+  sharky_u32 SrcW = S->Width;
+  sharky_u32 SrcH = S->Height;
+
+  for (sharky_i32 Dy = Dy0; Dy < Dy1; Dy++) {
+    sharky_u32 Sy = ((sharky_u32)Dy * SrcH) / (sharky_u32)Size;
+    if (Sy >= SrcH) { Sy = SrcH - 1u; }
+    if (CachedRow != Sy) {
+      SharkyDecodeSpriteRow (S, Sy, RowRgb, RowA);
+      CachedRow = Sy;
+    }
+    sharky_u32 *DstRow = Fb->Pixels + (sharky_usize)(DstY + Dy) * (sharky_usize)Fb->Stride + DstX;
+    for (sharky_i32 Dx = Dx0; Dx < Dx1; Dx++) {
+      sharky_u32 Sx = ((sharky_u32)Dx * SrcW) / (sharky_u32)Size;
+      if (Sx >= SrcW) { Sx = SrcW - 1u; }
+      sharky_u8 A = RowA[Sx];
+      if (A != 0u) {
+        DstRow[Dx] = SharkyBlendRgb (Fb->Format, DstRow[Dx], RowRgb[Sx], (sharky_u32)A);
+      }
+    }
+  }
+}
+
+/* Draw crisp OS icon centered at (IcCx, IcCy) using user-supplied sprites from C:\图标. */
 static inline void
 SharkyDrawOsIcon (
   const SHARKY_FB *Fb,
@@ -899,68 +983,28 @@ SharkyDrawOsIcon (
   sharky_i32       Size
   )
 {
+  const SHARKY_ICON_SPRITE *Sprite = NULL;
+  switch (Kind) {
+    case SharkyIconWindows:  Sprite = &gSharkyIconWindows;  break;
+    case SharkyIconMacos:    Sprite = &gSharkyIconMacos;    break;
+    case SharkyIconAndroid:  Sprite = &gSharkyIconAndroid;  break;
+    case SharkyIconRecovery: Sprite = &gSharkyIconRecovery; break;
+    case SharkyIconFastboot: Sprite = &gSharkyIconFastboot; break;
+    default:                 Sprite = NULL;                 break;
+  }
+  if (Sprite != NULL) {
+    SharkyDrawIconSprite (Fb, Sprite, IcCx, IcCy, Size);
+    return;
+  }
+  /* Fallback vector icon for unrecognized Linux entries */
   sharky_i32 X = IcCx - Size / 2;
   sharky_i32 Y = IcCy - Size / 2;
   sharky_i64 Rad256 = ((sharky_i64)Size * 256 * 24) / 100;
-  sharky_u32 BgHex = 0x2C2C2Eu;
-
-  switch (Kind) {
-    case SharkyIconWindows:  BgHex = 0x0A4A73u; break;
-    case SharkyIconMacos:    BgHex = 0x2563EBu; break;
-    case SharkyIconAndroid:  BgHex = 0x4F46E5u; break;
-    case SharkyIconRecovery: BgHex = 0xC2410Cu; break;
-    case SharkyIconFastboot: BgHex = 0x2C2C2Eu; break;
-    case SharkyIconLinux:    BgHex = 0x334155u; break;
-  }
-
-  SharkyDrawAaRoundedBox (Fb, X, Y, Size, Size, Rad256, BgHex);
-
-  if (Kind == SharkyIconWindows) {
-    sharky_i32 Gap = Size / 24;
-    if (Gap < 2) { Gap = 2; }
-    sharky_i32 Tile = (Size * 24) / 100;
-    sharky_i32 Ox = IcCx - Tile - Gap / 2;
-    sharky_i32 Oy = IcCy - Tile - Gap / 2;
-    sharky_i64 Tr = ((sharky_i64)Tile * 256) / 7;
-    SharkyDrawAaRoundedBox (Fb, Ox,            Oy,            Tile, Tile, Tr, 0x38BDF8u);
-    SharkyDrawAaRoundedBox (Fb, Ox + Tile + Gap, Oy,            Tile, Tile, Tr, 0x38BDF8u);
-    SharkyDrawAaRoundedBox (Fb, Ox,            Oy + Tile + Gap, Tile, Tile, Tr, 0x0EA5E9u);
-    SharkyDrawAaRoundedBox (Fb, Ox + Tile + Gap, Oy + Tile + Gap, Tile, Tile, Tr, 0x0EA5E9u);
-  } else if (Kind == SharkyIconMacos) {
-    sharky_i32 EyeR = Size / 18;
-    if (EyeR < 2) { EyeR = 2; }
-    SharkyDrawAaCircle (Fb, IcCx - Size / 6, IcCy - Size / 10, EyeR, 0, 0xFFFFFFu);
-    SharkyDrawAaCircle (Fb, IcCx + Size / 6, IcCy - Size / 10, EyeR, 0, 0xFFFFFFu);
-    sharky_i32 BarW = Size / 20;
-    if (BarW < 2) { BarW = 2; }
-    SharkyDrawAaRoundedBox (Fb, IcCx - BarW / 2, IcCy - Size / 10, BarW, Size / 4, (sharky_i64)BarW << 7, 0xFFFFFFu);
-    SharkyDrawAaRoundedBox (Fb, IcCx - Size / 5, IcCy + Size / 5, (Size * 2) / 5, BarW, (sharky_i64)BarW << 7, 0xFFFFFFu);
-  } else if (Kind == SharkyIconAndroid) {
-    sharky_i32 RingR = (Size * 28) / 100;
-    sharky_i32 Thick = Size / 14;
-    if (Thick < 3) { Thick = 3; }
-    SharkyDrawAaCircle (Fb, IcCx, IcCy, RingR, Thick, 0xFFFFFFu);
-    SharkyDrawAaRoundedBox (Fb, IcCx - RingR / 2, IcCy - Thick / 2, RingR, Thick, (sharky_i64)Thick << 7, 0xFFFFFFu);
-    SharkyDrawAaRoundedBox (Fb, IcCx - Thick / 2, IcCy - RingR / 2, Thick, RingR, (sharky_i64)Thick << 7, 0xFFFFFFu);
-  } else if (Kind == SharkyIconRecovery) {
-    sharky_i32 RingR = (Size * 29) / 100;
-    sharky_i32 Thick = Size / 15;
-    if (Thick < 3) { Thick = 3; }
-    SharkyDrawAaCircle (Fb, IcCx, IcCy, RingR, Thick, 0xFED7AAu);
-    SharkyDrawAaRoundedBox (Fb, IcCx - Size / 5, IcCy - Thick / 2, (Size * 2) / 5, Thick, (sharky_i64)Thick << 7, 0xFFFFFFu);
-    SharkyDrawAaRoundedBox (Fb, IcCx - Thick / 2, IcCy - Size / 5, Thick, (Size * 2) / 5, (sharky_i64)Thick << 7, 0xFFFFFFu);
-  } else if (Kind == SharkyIconFastboot) {
-    sharky_i32 OuterR = (Size * 28) / 100;
-    sharky_i32 Thick = Size / 14;
-    if (Thick < 3) { Thick = 3; }
-    SharkyDrawAaCircle (Fb, IcCx, IcCy, OuterR, Thick, 0xD1D1D6u);
-    SharkyDrawAaCircle (Fb, IcCx, IcCy, Size / 10, 0, 0xD1D1D6u);
-  } else {
-    sharky_i32 BarH = Size / 16;
-    if (BarH < 2) { BarH = 2; }
-    SharkyDrawAaRoundedBox (Fb, IcCx - Size / 4, IcCy - Size / 8, Size / 4, BarH, (sharky_i64)BarH << 7, 0xE2E8F0u);
-    SharkyDrawAaRoundedBox (Fb, IcCx, IcCy + Size / 10, Size / 4, BarH, (sharky_i64)BarH << 7, 0x38BDF8u);
-  }
+  SharkyDrawAaRoundedBox (Fb, X, Y, Size, Size, Rad256, 0x334155u);
+  sharky_i32 BarH = Size / 16;
+  if (BarH < 2) { BarH = 2; }
+  SharkyDrawAaRoundedBox (Fb, IcCx - Size / 4, IcCy - Size / 8, Size / 4, BarH, (sharky_i64)BarH << 7, 0xE2E8F0u);
+  SharkyDrawAaRoundedBox (Fb, IcCx, IcCy + Size / 10, Size / 4, BarH, (sharky_i64)BarH << 7, 0x38BDF8u);
 }
 
 /* Draw one Apple-style pure-black picker tile: rounded #1C1C1E + 1px #3A3A3C focus box,
@@ -1082,6 +1126,29 @@ SharkyMenuClearFramebuffer (const SHARKY_FB *Fb)
   for (sharky_usize i = 0u; i < TotalPixels; i++) {
     Fb->Pixels[i] = 0x00000000u;
   }
+}
+
+/* Render a single option card (fast zero-flicker update when switching selection). */
+static inline void
+SharkyMenuRenderCard (
+  const SHARKY_FB          *Fb,
+  const SHARKY_MENU_LAYOUT *L,
+  sharky_u32                Index,
+  sharky_u32                IsSelected,
+  sharky_u32                ProgressPermille
+  )
+{
+  if (Fb == NULL || Fb->Pixels == NULL || L == NULL) {
+    return;
+  }
+  sharky_u32 Count = L->ItemCount;
+  if (Count == 0u || Count > SHARKY_MENU_MAX_ITEMS) {
+    Count = SHARKY_MENU_ITEM_COUNT;
+  }
+  if (Index >= Count) {
+    return;
+  }
+  SharkyDrawCard (Fb, L, Index, IsSelected ? 1u : 0u, IsSelected ? ProgressPermille : 0u);
 }
 
 /* Render ONLY the option cards (fast dirty-rect update on key press or countdown tick). */
