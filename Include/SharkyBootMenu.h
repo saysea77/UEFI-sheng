@@ -925,7 +925,7 @@ SharkyDecodeSpriteRow (
 }
 
 /* Draw a custom RLE-indexed RGBA icon sprite centered at (IcCx, IcCy) scaled to Size x Size.
- * Uses only ~1.6 KB stack, zero heap, zero float, bilinear-like alpha smoothing. */
+ * Uses 2-row bilinear sampling (~3.2 KB stack), zero heap, zero float, razor-smooth edges. */
 static inline void
 SharkyDrawIconSprite (
   const SHARKY_FB          *Fb,
@@ -935,7 +935,7 @@ SharkyDrawIconSprite (
   sharky_i32                Size
   )
 {
-  if (Fb == NULL || Fb->Pixels == NULL || S == NULL || S->Width == 0u || S->Height == 0u || S->Width > 160u || Size <= 0) {
+  if (Fb == NULL || Fb->Pixels == NULL || S == NULL || S->Width == 0u || S->Height == 0u || S->Width > 256u || Size <= 0) {
     return;
   }
   sharky_i32 DstX = IcCx - Size / 2;
@@ -948,27 +948,62 @@ SharkyDrawIconSprite (
   if (DstX + Dx1 > (sharky_i32)Fb->Width) { Dx1 = (sharky_i32)Fb->Width - DstX; }
   if (Dx0 >= Dx1 || Dy0 >= Dy1) { return; }
 
-  sharky_u32 RowRgb[160];
-  sharky_u8  RowA[160];
-  sharky_u32 CachedRow = 0xFFFFFFFFu;
+  sharky_u32 RowRgb0[256];
+  sharky_u8  RowA0[256];
+  sharky_u32 RowRgb1[256];
+  sharky_u8  RowA1[256];
+  sharky_u32 Cached0 = 0xFFFFFFFFu;
+  sharky_u32 Cached1 = 0xFFFFFFFFu;
   sharky_u32 SrcW = S->Width;
   sharky_u32 SrcH = S->Height;
 
   for (sharky_i32 Dy = Dy0; Dy < Dy1; Dy++) {
-    sharky_u32 Sy = ((sharky_u32)Dy * SrcH) / (sharky_u32)Size;
-    if (Sy >= SrcH) { Sy = SrcH - 1u; }
-    if (CachedRow != Sy) {
-      SharkyDecodeSpriteRow (S, Sy, RowRgb, RowA);
-      CachedRow = Sy;
+    sharky_i64 Sy256 = ((((sharky_i64)Dy * 2 + 1) * (sharky_i64)SrcH * 128) / (sharky_i64)Size) - 128;
+    if (Sy256 < 0) { Sy256 = 0; }
+    sharky_u32 Sy0 = (sharky_u32)(Sy256 >> 8);
+    if (Sy0 >= SrcH) { Sy0 = SrcH - 1u; }
+    sharky_u32 Sy1 = (Sy0 + 1u < SrcH) ? (Sy0 + 1u) : (SrcH - 1u);
+    sharky_u32 Fy = (sharky_u32)(Sy256 & 0xFF);
+
+    if (Cached0 != Sy0) {
+      SharkyDecodeSpriteRow (S, Sy0, RowRgb0, RowA0);
+      Cached0 = Sy0;
     }
+    if (Cached1 != Sy1) {
+      if (Sy1 == Sy0) {
+        for (sharky_u32 i = 0u; i < SrcW; i++) { RowRgb1[i] = RowRgb0[i]; RowA1[i] = RowA0[i]; }
+      } else {
+        SharkyDecodeSpriteRow (S, Sy1, RowRgb1, RowA1);
+      }
+      Cached1 = Sy1;
+    }
+
     sharky_u32 *DstRow = Fb->Pixels + (sharky_usize)(DstY + Dy) * (sharky_usize)Fb->Stride + DstX;
     for (sharky_i32 Dx = Dx0; Dx < Dx1; Dx++) {
-      sharky_u32 Sx = ((sharky_u32)Dx * SrcW) / (sharky_u32)Size;
-      if (Sx >= SrcW) { Sx = SrcW - 1u; }
-      sharky_u8 A = RowA[Sx];
-      if (A != 0u) {
-        DstRow[Dx] = SharkyBlendRgb (Fb->Format, DstRow[Dx], RowRgb[Sx], (sharky_u32)A);
-      }
+      sharky_i64 Sx256 = ((((sharky_i64)Dx * 2 + 1) * (sharky_i64)SrcW * 128) / (sharky_i64)Size) - 128;
+      if (Sx256 < 0) { Sx256 = 0; }
+      sharky_u32 Sx0 = (sharky_u32)(Sx256 >> 8);
+      if (Sx0 >= SrcW) { Sx0 = SrcW - 1u; }
+      sharky_u32 Sx1 = (Sx0 + 1u < SrcW) ? (Sx0 + 1u) : (SrcW - 1u);
+      sharky_u32 Fx = (sharky_u32)(Sx256 & 0xFF);
+
+      sharky_u32 W00 = (256u - Fx) * (256u - Fy);
+      sharky_u32 W10 = Fx * (256u - Fy);
+      sharky_u32 W01 = (256u - Fx) * Fy;
+      sharky_u32 W11 = Fx * Fy;
+
+      sharky_u32 A = (RowA0[Sx0] * W00 + RowA0[Sx1] * W10 + RowA1[Sx0] * W01 + RowA1[Sx1] * W11 + 32768u) >> 16;
+      if (A == 0u) { continue; }
+      if (A > 255u) { A = 255u; }
+
+      sharky_u32 C00 = RowRgb0[Sx0], C10 = RowRgb0[Sx1], C01 = RowRgb1[Sx0], C11 = RowRgb1[Sx1];
+      sharky_u32 R = (((C00 >> 16) & 0xFFu) * W00 + ((C10 >> 16) & 0xFFu) * W10 +
+                      ((C01 >> 16) & 0xFFu) * W01 + ((C11 >> 16) & 0xFFu) * W11 + 32768u) >> 16;
+      sharky_u32 G = (((C00 >> 8) & 0xFFu)  * W00 + ((C10 >> 8) & 0xFFu)  * W10 +
+                      ((C01 >> 8) & 0xFFu)  * W01 + ((C11 >> 8) & 0xFFu)  * W11 + 32768u) >> 16;
+      sharky_u32 B = ((C00 & 0xFFu)         * W00 + (C10 & 0xFFu)         * W10 +
+                      (C01 & 0xFFu)         * W01 + (C11 & 0xFFu)         * W11 + 32768u) >> 16;
+      DstRow[Dx] = SharkyBlendRgb (Fb->Format, DstRow[Dx], (R << 16) | (G << 8) | B, A);
     }
   }
 }
