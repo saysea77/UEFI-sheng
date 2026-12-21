@@ -1847,6 +1847,82 @@ ShengTryBootFromAllFs (VOID)
     EFI_HANDLE *BlkHandles = NULL;
     if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &BlkCount, &BlkHandles))) {
       ShengSwitchActiveSlotAllLuns (BlkHandles, BlkCount, SharkySlotB);
+      /* One-shot slot B: prio=3 | active=1 | tries=1 | ok=0 | unbootable=0 so next reboot returns to slot A (System OS77) */
+      UINTN  EntriesBufSz = (UINTN)SHARKY_GPT_MAX_ENTRIES * (UINTN)SHARKY_GPT_ENTRY_SIZE;
+      UINT8 *PrimHdr = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+      UINT8 *BakHdr  = AllocateZeroPool (SHARKY_GPT_SECTOR_SIZE);
+      UINT8 *Entries = AllocateZeroPool (EntriesBufSz);
+      if (PrimHdr != NULL && BakHdr != NULL && Entries != NULL) {
+        for (UINTN I = 0; I < BlkCount; I++) {
+          EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+          if (EFI_ERROR (gBS->HandleProtocol (BlkHandles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+              BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent ||
+              BlkIo->Media->LogicalPartition || BlkIo->Media->BlockSize != SHARKY_GPT_SECTOR_SIZE ||
+              BlkIo->Media->LastBlock < 32ULL) {
+            continue;
+          }
+          if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr))) {
+            continue;
+          }
+          UINT32 Hsz = 0, Npe = 0;
+          UINT64 AltLba = 0, Pelba = 0;
+          if (!SharkyValidateGptPrimary (PrimHdr, NULL, &Hsz, &Npe, &AltLba, &Pelba)) {
+            continue;
+          }
+          UINT64 EntryBlocks = (((UINT64)Npe * SHARKY_GPT_ENTRY_SIZE) + (SHARKY_GPT_SECTOR_SIZE - 1ULL)) / SHARKY_GPT_SECTOR_SIZE;
+          UINTN  EntryBytes  = (UINTN)(EntryBlocks * SHARKY_GPT_SECTOR_SIZE);
+          if (Pelba < 2ULL || Pelba + EntryBlocks > BlkIo->Media->LastBlock || EntryBytes > EntriesBufSz) {
+            continue;
+          }
+          if (EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries))) {
+            continue;
+          }
+          if (!SharkyValidateGptPrimary (PrimHdr, Entries, &Hsz, &Npe, &AltLba, &Pelba)) {
+            continue;
+          }
+          UINT32 Mod = 0;
+          for (UINT32 E = 0; E < Npe; E++) {
+            UINT8 *Ent = Entries + (UINTN)E * SHARKY_GPT_ENTRY_SIZE;
+            if (SharkyGptEntrySlot (Ent) == SharkySlotB) {
+              UINT64 Attr = SharkyReadLe64 (Ent + 48u);
+              Attr = (Attr & ~SHARKY_GPT_ATTR_AB_MASK) | 0x000F000000000000ULL;
+              SharkyWriteLe64 (Ent + 48u, Attr);
+              Mod++;
+            }
+          }
+          if (Mod == 0) {
+            continue;
+          }
+          BOOLEAN BakValid = FALSE;
+          UINT64  BakPelba = 0ULL;
+          if (AltLba > Pelba + EntryBlocks && AltLba <= BlkIo->Media->LastBlock &&
+              !EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr))) {
+            if (SharkyValidateGptBackup (BakHdr, AltLba, Pelba, EntryBlocks, Npe, &BakPelba)) {
+              BakValid = TRUE;
+            }
+          }
+          UINT32 NewPecrc = SharkyCrc32 (Entries, (sharky_usize)Npe * SHARKY_GPT_ENTRY_SIZE);
+          SharkyWriteLe32 (PrimHdr + 88u, NewPecrc);
+          SharkyWriteLe32 (PrimHdr + 16u, 0u);
+          SharkyWriteLe32 (PrimHdr + 16u, SharkyCrc32 (PrimHdr, Hsz));
+          (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, Pelba, EntryBytes, Entries);
+          (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1ULL, SHARKY_GPT_SECTOR_SIZE, PrimHdr);
+          if (BakValid) {
+            UINT32 BakHsz = SharkyReadLe32 (BakHdr + 12u);
+            if (BakHsz >= 92u && BakHsz <= 512u) {
+              SharkyWriteLe32 (BakHdr + 88u, NewPecrc);
+              SharkyWriteLe32 (BakHdr + 16u, 0u);
+              SharkyWriteLe32 (BakHdr + 16u, SharkyCrc32 (BakHdr, BakHsz));
+              (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, BakPelba, EntryBytes, Entries);
+              (VOID)BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, AltLba, SHARKY_GPT_SECTOR_SIZE, BakHdr);
+            }
+          }
+          BlkIo->FlushBlocks (BlkIo);
+        }
+      }
+      if (PrimHdr != NULL) { FreePool (PrimHdr); }
+      if (BakHdr != NULL)  { FreePool (BakHdr); }
+      if (Entries != NULL) { FreePool (Entries); }
       FreePool (BlkHandles);
     }
     if (Handles != NULL) { FreePool (Handles); }
