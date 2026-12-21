@@ -64,7 +64,8 @@ jobs:
               (1, shear, -shear * 165, 0, 1, 0),
               resample=Image.BICUBIC,
           )
-          canvas.paste(num_sheared, (x_num - 60, base_y - 165), num_sheared)
+          # Raise flowing "77" slightly for cleaner baseline alignment with "System OS"
+          canvas.paste(num_sheared, (x_num - 60, base_y - 178), num_sheared)
 
           nz = canvas.getbbox()
           assert nz is not None
