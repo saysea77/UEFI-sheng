@@ -21,25 +21,51 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             acpica-tools build-essential uuid-dev python3-pip python3-venv \
             clang lld llvm nasm gcc-aarch64-linux-gnu git mkbootimg \
-            mono-devel dosfstools mtools fonts-noto-cjk python3-pil
+            mono-devel dosfstools mtools fonts-liberation2 fonts-urw-base35 python3-pil
 
-      - name: Render Chinese title (系统选择) into SharkyBootMenuFont.h
+      - name: Render stylish title (System OS77) into SharkyBootMenuFont.h
         run: |
           python3 - << 'PY'
           import re, subprocess
           from pathlib import Path
           from PIL import Image, ImageDraw, ImageFont
 
-          out = subprocess.check_output(
-              ["fc-match", "-f", "%{file}", "Noto Sans CJK SC:style=Bold"], text=True
-          ).strip()
-          print("Using CJK font:", out)
-          font = ImageFont.truetype(out, 112)
-          text = "系统选择"
-          pad = 32
-          canvas = Image.new("L", (1200, 260), 0)
+          def pick_font(spec):
+              return subprocess.check_output(["fc-match", "-f", "%{file}", spec], text=True).strip()
+
+          sans_path = pick_font("Liberation Sans:style=Bold")
+          ital_path = pick_font("Z003:style=MediumItalic")
+          if not ital_path:
+              ital_path = pick_font("Liberation Serif:style=Bold Italic")
+          print("Using sans:", sans_path, "italic:", ital_path)
+
+          f_main = ImageFont.truetype(sans_path, 108)
+          f_num  = ImageFont.truetype(ital_path, 146)
+
+          t_main = "System OS "
+          t_num  = "77"
+
+          pad = 40
+          canvas = Image.new("L", (1400, 280), 0)
           draw = ImageDraw.Draw(canvas)
-          draw.text((pad, pad), text, fill=255, font=font)
+
+          base_y = pad + 115
+          draw.text((pad, base_y), t_main, fill=255, font=f_main, anchor="ls")
+          x_num = pad + int(round(f_main.getlength(t_main))) - 6
+
+          # Render flowing "77" on its own layer with subtle italic elegance
+          num_layer = Image.new("L", (500, 260), 0)
+          ImageDraw.Draw(num_layer).text((60, 165), t_num, fill=255, font=f_num, anchor="ls")
+          # Subtle extra forward slant (shear) for sleek flowing look
+          shear = 0.14
+          num_sheared = num_layer.transform(
+              num_layer.size,
+              Image.AFFINE,
+              (1, shear, -shear * 165, 0, 1, 0),
+              resample=Image.BICUBIC,
+          )
+          canvas.paste(num_sheared, (x_num - 60, base_y - 165), num_sheared)
+
           nz = canvas.getbbox()
           assert nz is not None
           crop = canvas.crop(nz)
@@ -98,7 +124,7 @@ jobs:
           hdr = Path("winuefi/Include/SharkyBootMenuFont.h")
           txt = hdr.read_text(encoding="utf-8")
           new_block = (
-              '/* Title: "系统选择" (Noto Sans CJK SC Bold) */\n'
+              '/* Title: "System OS77" (Liberation Sans Bold + Z003 Italic flowing 77) */\n'
               + fmt_u32("gSharkyTitleRowOff", row_offs) + "\n"
               + fmt_u8("gSharkyTitleData", bytes(blob)) + "\n"
               + "static const SHARKY_GLYPH_RUN gSharkyGlyphTitle = {\n"
@@ -118,7 +144,7 @@ jobs:
           if m and w > int(m.group(1)):
               txt = txt.replace(m.group(0), f"#define SHARKY_FONT_MAX_RUN_WIDTH  {w}u", 1)
           hdr.write_text(txt, encoding="utf-8")
-          print(f"Replaced title with 系统选择: {w}x{h} rle={len(blob)}B")
+          print(f"Replaced title with System OS77: {w}x{h} rle={len(blob)}B")
           PY
 
       - name: Verify Sheng ACPI SSDT & Host Unit Tests (ASan+UBSan)
