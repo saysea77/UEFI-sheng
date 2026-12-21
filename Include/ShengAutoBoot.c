@@ -1441,10 +1441,10 @@ ShengShowDynamicBootMenu (
         Countdown  = FALSE;
         NeedRedraw = TRUE;
       }
-      if (Key.ScanCode == SCAN_UP) {
+      if (Key.ScanCode == SCAN_UP || Key.ScanCode == SCAN_LEFT) {
         Selected   = (Selected == 0U) ? (ItemCount - 1U) : (Selected - 1U);
         NeedRedraw = TRUE;
-      } else if (Key.ScanCode == SCAN_DOWN) {
+      } else if (Key.ScanCode == SCAN_DOWN || Key.ScanCode == SCAN_RIGHT) {
         Selected   = (Selected + 1U) % ItemCount;
         NeedRedraw = TRUE;
       } else if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN || Key.UnicodeChar == L'\n') {

@@ -26,16 +26,16 @@
 #define SHARKY_MENU_LABEL_MAX   48u /* Null-terminated ASCII display label buffer */
 #define SHARKY_MENU_REF_HEIGHT  2032u
 
-/* Exact solid matte dark palette (0x00RRGGBB) — ZERO gradients */
-#define SHARKY_COL_CANVAS       0x0B0D12u
-#define SHARKY_COL_TITLE        0xF4F7FBu
-#define SHARKY_COL_CARD_SEL_BG  0x1A202Cu
-#define SHARKY_COL_CARD_SEL_BD  0x4D8DFFu
-#define SHARKY_COL_CARD_SEL_TX  0xF4F7FBu
-#define SHARKY_COL_CARD_UNS_BG  0x12151Cu
-#define SHARKY_COL_CARD_UNS_BD  0x232936u
-#define SHARKY_COL_CARD_UNS_TX  0x8A94A6u
-#define SHARKY_COL_ACCENT       0x4D8DFFu
+/* Exact Apple-style pure-black picker palette (0x00RRGGBB) */
+#define SHARKY_COL_CANVAS       0x000000u
+#define SHARKY_COL_TITLE        0xF5F5F7u
+#define SHARKY_COL_CARD_SEL_BG  0x1C1C1Eu
+#define SHARKY_COL_CARD_SEL_BD  0x3A3A3Cu
+#define SHARKY_COL_CARD_SEL_TX  0xF5F5F7u
+#define SHARKY_COL_CARD_UNS_BG  0x000000u
+#define SHARKY_COL_CARD_UNS_BD  0x000000u
+#define SHARKY_COL_CARD_UNS_TX  0x8E8E93u
+#define SHARKY_COL_ACCENT       0xF5F5F7u
 
 typedef enum {
   SharkyPixelBgrx = 0, /* EFI PixelBlueGreenRedReserved8BitPerColor: LE 0x00RRGGBB */
@@ -254,26 +254,27 @@ SharkyComputeLayoutDynamic (
   sharky_u32 ScaleNum = MinDim;
   sharky_u32 ScaleDen = SHARKY_MENU_REF_HEIGHT;
 
-  sharky_u32 RefCardW = 860u;
-  sharky_u32 RefMaxW  = ((sharky_u32)gSharkyGlyphTitle.Width > RefCardW)
-                          ? (sharky_u32)gSharkyGlyphTitle.Width
-                          : RefCardW;
+  /* Apple-style horizontal card row sized to fit 1..6 cards cleanly */
+  sharky_u32 RefCardW   = (ItemCount >= 6u) ? 330u : ((ItemCount >= 5u) ? 380u : 420u);
+  sharky_u32 RefCardH   = (ItemCount >= 6u) ? 390u : ((ItemCount >= 5u) ? 430u : 460u);
+  sharky_u32 RefCardGap = (ItemCount >= 6u) ? 40u  : ((ItemCount >= 5u) ? 56u  : 72u);
+  sharky_u32 RefRowW    = ItemCount * RefCardW + (ItemCount - 1u) * RefCardGap;
+  sharky_u32 RefMaxW    = ((sharky_u32)gSharkyGlyphTitle.Width > RefRowW)
+                            ? (sharky_u32)gSharkyGlyphTitle.Width
+                            : RefRowW;
 
-  /* Guarantee title and cards always fit with generous horizontal margins. */
+  /* Guarantee title and horizontal card row fit with generous side margins. */
   if (Width > 0u && RefMaxW > 0u) {
-    sharky_u64 MaxScaleNum = ((sharky_u64)Width * 84u * ScaleDen) / (100u * (sharky_u64)RefMaxW);
+    sharky_u64 MaxScaleNum = ((sharky_u64)Width * 88u * ScaleDen) / (100u * (sharky_u64)RefMaxW);
     if (MaxScaleNum < (sharky_u64)ScaleNum) {
       ScaleNum = (sharky_u32)MaxScaleNum;
     }
   }
-  /* Guarantee vertical fit across 1..6 stacked cards on any aspect ratio. */
-  sharky_u32 RefTitleGap = (ItemCount >= 5u) ? 60u : ((ItemCount >= 4u) ? 76u : 96u);
-  sharky_u32 RefCardH    = (ItemCount >= 5u) ? 114u : ((ItemCount >= 4u) ? 128u : 138u);
-  sharky_u32 RefCardGap  = (ItemCount >= 5u) ? 20u : ((ItemCount >= 4u) ? 24u : 28u);
-  sharky_u32 RefTotalH   = (sharky_u32)gSharkyGlyphTitle.Height + RefTitleGap
-                         + ItemCount * RefCardH + (ItemCount - 1u) * RefCardGap;
+  /* Guarantee vertical fit (title + generous gap + card row). */
+  sharky_u32 RefTitleGap = 150u;
+  sharky_u32 RefTotalH   = (sharky_u32)gSharkyGlyphTitle.Height + RefTitleGap + RefCardH;
   if (Height > 0u && RefTotalH > 0u) {
-    sharky_u64 MaxScaleV = ((sharky_u64)Height * 82u * ScaleDen) / (100u * (sharky_u64)RefTotalH);
+    sharky_u64 MaxScaleV = ((sharky_u64)Height * 80u * ScaleDen) / (100u * (sharky_u64)RefTotalH);
     if (MaxScaleV < (sharky_u64)ScaleNum) {
       ScaleNum = (sharky_u32)MaxScaleV;
     }
@@ -294,16 +295,16 @@ SharkyComputeLayoutDynamic (
 
   if (TitleW < 1)  { TitleW = 1; }
   if (TitleH < 1)  { TitleH = 1; }
-  if (CardW < 64)  { CardW = 64; }
-  if (CardH < 24)  { CardH = 24; }
-  if (CardGap < 4) { CardGap = 4; }
+  if (CardW < 48)  { CardW = 48; }
+  if (CardH < 64)  { CardH = 64; }
+  if (CardGap < 6) { CardGap = 6; }
 
-  sharky_i32 CardsH = (sharky_i32)ItemCount * CardH + (sharky_i32)(ItemCount - 1u) * CardGap;
-  sharky_i32 TotalH = TitleH + TitleGap + CardsH;
-  /* Subtle upward optical centering (~1.2% of reference height) so visual weight sits calmly centered. */
-  sharky_i32 OpticalNudge = SharkyScaleI32 (24, ScaleNum, ScaleDen);
+  sharky_i32 RowW   = (sharky_i32)ItemCount * CardW + (sharky_i32)(ItemCount - 1u) * CardGap;
+  sharky_i32 TotalH = TitleH + TitleGap + CardH;
+  /* Subtle upward optical centering so icons sit gracefully centered on 3:2 tablet panel */
+  sharky_i32 OpticalNudge = SharkyScaleI32 (36, ScaleNum, ScaleDen);
   sharky_i32 TopY = ((sharky_i32)Height - TotalH) / 2 - OpticalNudge;
-  if (TopY < 16) {
+  if (TopY < 20) {
     TopY = ((sharky_i32)Height - TotalH) / 2;
     if (TopY < 0) { TopY = 0; }
   }
@@ -313,35 +314,32 @@ SharkyComputeLayoutDynamic (
   Out->TitleRect.W = TitleW;
   Out->TitleRect.H = TitleH;
 
-  sharky_i32 CardX  = ((sharky_i32)Width - CardW) / 2;
-  sharky_i32 Card0Y = TopY + TitleH + TitleGap;
+  sharky_i32 RowX0 = ((sharky_i32)Width - RowW) / 2;
+  sharky_i32 RowY  = TopY + TitleH + TitleGap;
 
   for (sharky_u32 i = 0u; i < ItemCount; i++) {
-    Out->CardRect[i].X = CardX;
-    Out->CardRect[i].Y = Card0Y + (sharky_i32)i * (CardH + CardGap);
+    Out->CardRect[i].X = RowX0 + (sharky_i32)i * (CardW + CardGap);
+    Out->CardRect[i].Y = RowY;
     Out->CardRect[i].W = CardW;
     Out->CardRect[i].H = CardH;
   }
 
-  Out->CardsBounds.X = CardX - 4;
-  Out->CardsBounds.Y = Card0Y - 4;
-  Out->CardsBounds.W = CardW + 8;
-  Out->CardsBounds.H = CardsH + 8;
+  Out->CardsBounds.X = (RowX0 > 4) ? (RowX0 - 4) : 0;
+  Out->CardsBounds.Y = (RowY > 4) ? (RowY - 4) : 0;
+  Out->CardsBounds.W = RowW + 8;
+  Out->CardsBounds.H = CardH + 8;
 
-  Out->CardRadius256  = SharkyScaleI32 (22 * 256, ScaleNum, ScaleDen);
+  Out->CardRadius256  = SharkyScaleI32 (36 * 256, ScaleNum, ScaleDen);
   Out->BorderWidth256 = SharkyScaleI32 (2 * 256,  ScaleNum, ScaleDen);
-  if (Out->BorderWidth256 < 320) {
-    Out->BorderWidth256 = 320; /* Minimum 1.25px crisp border on low-res screens */
+  if (Out->BorderWidth256 < 256) {
+    Out->BorderWidth256 = 256; /* Crisp 1px border on low-res screens */
   }
-  Out->PillInsetX = SharkyScaleI32 (30, ScaleNum, ScaleDen);
-  Out->PillWidth  = SharkyScaleI32 (7,  ScaleNum, ScaleDen);
-  Out->PillHeight = SharkyScaleI32 ((ItemCount >= 5u) ? 48 : 56, ScaleNum, ScaleDen);
-  if (Out->PillWidth < 3)   { Out->PillWidth = 3; }
-  if (Out->PillHeight < 12) { Out->PillHeight = 12; }
-
-  Out->TextInsetX     = SharkyScaleI32 (72, ScaleNum, ScaleDen);
-  Out->TextRightPad   = SharkyScaleI32 (44, ScaleNum, ScaleDen);
-  Out->HairlineHeight = SharkyScaleI32 (3,  ScaleNum, ScaleDen);
+  Out->PillInsetX     = SharkyScaleI32 (40, ScaleNum, ScaleDen);
+  Out->PillWidth      = 0;
+  Out->PillHeight     = 0;
+  Out->TextInsetX     = SharkyScaleI32 (20, ScaleNum, ScaleDen);
+  Out->TextRightPad   = SharkyScaleI32 (20, ScaleNum, ScaleDen);
+  Out->HairlineHeight = SharkyScaleI32 (4,  ScaleNum, ScaleDen);
   if (Out->HairlineHeight < 2) { Out->HairlineHeight = 2; }
 }
 
@@ -780,8 +778,193 @@ SharkyDrawAsciiString (
   }
 }
 
-/* Draw one rounded matte card with analytical SDF border, optional left vertical
- * rounded accent pill (selected), optional 3px bottom countdown hairline, and dynamic label. */
+/* Case-insensitive ASCII substring helper for automatic OS icon selection. */
+static inline sharky_u32
+SharkyLabelHasCi (const char *Hay, const char *Needle)
+{
+  if (Hay == NULL || Needle == NULL || Needle[0] == '\0') { return 0u; }
+  for (sharky_u32 i = 0u; Hay[i] != '\0'; i++) {
+    sharky_u32 j = 0u;
+    while (Needle[j] != '\0' && Hay[i + j] != '\0') {
+      char A = Hay[i + j];
+      char B = Needle[j];
+      if (A >= 'A' && A <= 'Z') { A = (char)(A + 32); }
+      if (B >= 'A' && B <= 'Z') { B = (char)(B + 32); }
+      if (A != B) { break; }
+      j++;
+    }
+    if (Needle[j] == '\0') { return 1u; }
+  }
+  return 0u;
+}
+
+typedef enum {
+  SharkyIconWindows = 0,
+  SharkyIconMacos   = 1,
+  SharkyIconAndroid = 2,
+  SharkyIconRecovery = 3,
+  SharkyIconFastboot = 4,
+  SharkyIconLinux   = 5
+} SHARKY_ICON_KIND;
+
+static inline SHARKY_ICON_KIND
+SharkyClassifyIcon (const char *Label)
+{
+  if (SharkyLabelHasCi (Label, "win"))      { return SharkyIconWindows; }
+  if (SharkyLabelHasCi (Label, "mac"))      { return SharkyIconMacos; }
+  if (SharkyLabelHasCi (Label, "hyper") ||
+      SharkyLabelHasCi (Label, "android"))  { return SharkyIconAndroid; }
+  if (SharkyLabelHasCi (Label, "recovery")) { return SharkyIconRecovery; }
+  if (SharkyLabelHasCi (Label, "fastboot")) { return SharkyIconFastboot; }
+  return SharkyIconLinux;
+}
+
+/* Blend an anti-aliased rounded box inside a target framebuffer region (zero heap, zero float). */
+static inline void
+SharkyDrawAaRoundedBox (
+  const SHARKY_FB *Fb,
+  sharky_i32       X,
+  sharky_i32       Y,
+  sharky_i32       W,
+  sharky_i32       H,
+  sharky_i64       Rad256,
+  sharky_u32       FillHex
+  )
+{
+  if (W <= 0 || H <= 0) { return; }
+  sharky_i64 Cx256 = ((sharky_i64)X * 2 + (sharky_i64)W) << 7;
+  sharky_i64 Cy256 = ((sharky_i64)Y * 2 + (sharky_i64)H) << 7;
+  sharky_i64 Hx256 = (sharky_i64)W << 7;
+  sharky_i64 Hy256 = (sharky_i64)H << 7;
+  sharky_i32 X0 = (X - 2 < 0) ? 0 : (X - 2);
+  sharky_i32 Y0 = (Y - 2 < 0) ? 0 : (Y - 2);
+  sharky_i32 X1 = (X + W + 2 > (sharky_i32)Fb->Width)  ? (sharky_i32)Fb->Width  : (X + W + 2);
+  sharky_i32 Y1 = (Y + H + 2 > (sharky_i32)Fb->Height) ? (sharky_i32)Fb->Height : (Y + H + 2);
+  for (sharky_i32 Py = Y0; Py < Y1; Py++) {
+    sharky_u32 *Row = Fb->Pixels + (sharky_usize)Py * (sharky_usize)Fb->Stride;
+    for (sharky_i32 Px = X0; Px < X1; Px++) {
+      sharky_i32 Cov = SharkyClampCov255 (SharkyRoundedRectSdf256 (Px, Py, Cx256, Cy256, Hx256, Hy256, Rad256));
+      if (Cov > 0) {
+        Row[Px] = SharkyBlendRgb (Fb->Format, Row[Px], FillHex, (sharky_u32)Cov);
+      }
+    }
+  }
+}
+
+/* Blend an anti-aliased circle or ring (RingThickness <= 0 => filled circle). */
+static inline void
+SharkyDrawAaCircle (
+  const SHARKY_FB *Fb,
+  sharky_i32       Cx,
+  sharky_i32       Cy,
+  sharky_i32       R,
+  sharky_i32       RingThickness,
+  sharky_u32       FillHex
+  )
+{
+  if (R <= 0) { return; }
+  sharky_i64 Cx256 = ((sharky_i64)Cx << 8) + 128;
+  sharky_i64 Cy256 = ((sharky_i64)Cy << 8) + 128;
+  sharky_i64 R256  = (sharky_i64)R << 8;
+  sharky_i64 InR256 = (RingThickness > 0 && RingThickness < R) ? ((sharky_i64)(R - RingThickness) << 8) : 0;
+  sharky_i32 X0 = (Cx - R - 2 < 0) ? 0 : (Cx - R - 2);
+  sharky_i32 Y0 = (Cy - R - 2 < 0) ? 0 : (Cy - R - 2);
+  sharky_i32 X1 = (Cx + R + 2 > (sharky_i32)Fb->Width)  ? (sharky_i32)Fb->Width  : (Cx + R + 2);
+  sharky_i32 Y1 = (Cy + R + 2 > (sharky_i32)Fb->Height) ? (sharky_i32)Fb->Height : (Cy + R + 2);
+  for (sharky_i32 Py = Y0; Py < Y1; Py++) {
+    sharky_u32 *Row = Fb->Pixels + (sharky_usize)Py * (sharky_usize)Fb->Stride;
+    sharky_i64 Dy = (((sharky_i64)Py << 8) + 128) - Cy256;
+    for (sharky_i32 Px = X0; Px < X1; Px++) {
+      sharky_i64 Dx = (((sharky_i64)Px << 8) + 128) - Cx256;
+      sharky_i64 Dist = (sharky_i64)SharkyISqrt64 ((sharky_u64)(Dx * Dx) + (sharky_u64)(Dy * Dy));
+      sharky_i32 Cov = SharkyClampCov255 (Dist - R256);
+      if (Cov > 0 && RingThickness > 0 && RingThickness < R) {
+        sharky_i32 InCov = SharkyClampCov255 (Dist - InR256);
+        Cov = (Cov * (255 - InCov) + 127) / 255;
+      }
+      if (Cov > 0) {
+        Row[Px] = SharkyBlendRgb (Fb->Format, Row[Px], FillHex, (sharky_u32)Cov);
+      }
+    }
+  }
+}
+
+/* Draw crisp Apple-style vector rounded squircle icon centered at (IcCx, IcCy). */
+static inline void
+SharkyDrawOsIcon (
+  const SHARKY_FB *Fb,
+  SHARKY_ICON_KIND Kind,
+  sharky_i32       IcCx,
+  sharky_i32       IcCy,
+  sharky_i32       Size
+  )
+{
+  sharky_i32 X = IcCx - Size / 2;
+  sharky_i32 Y = IcCy - Size / 2;
+  sharky_i64 Rad256 = ((sharky_i64)Size * 256 * 24) / 100;
+  sharky_u32 BgHex = 0x2C2C2Eu;
+
+  switch (Kind) {
+    case SharkyIconWindows:  BgHex = 0x0A4A73u; break;
+    case SharkyIconMacos:    BgHex = 0x2563EBu; break;
+    case SharkyIconAndroid:  BgHex = 0x4F46E5u; break;
+    case SharkyIconRecovery: BgHex = 0xC2410Cu; break;
+    case SharkyIconFastboot: BgHex = 0x2C2C2Eu; break;
+    case SharkyIconLinux:    BgHex = 0x334155u; break;
+  }
+
+  SharkyDrawAaRoundedBox (Fb, X, Y, Size, Size, Rad256, BgHex);
+
+  if (Kind == SharkyIconWindows) {
+    sharky_i32 Gap = Size / 24;
+    if (Gap < 2) { Gap = 2; }
+    sharky_i32 Tile = (Size * 24) / 100;
+    sharky_i32 Ox = IcCx - Tile - Gap / 2;
+    sharky_i32 Oy = IcCy - Tile - Gap / 2;
+    sharky_i64 Tr = ((sharky_i64)Tile * 256) / 7;
+    SharkyDrawAaRoundedBox (Fb, Ox,            Oy,            Tile, Tile, Tr, 0x38BDF8u);
+    SharkyDrawAaRoundedBox (Fb, Ox + Tile + Gap, Oy,            Tile, Tile, Tr, 0x38BDF8u);
+    SharkyDrawAaRoundedBox (Fb, Ox,            Oy + Tile + Gap, Tile, Tile, Tr, 0x0EA5E9u);
+    SharkyDrawAaRoundedBox (Fb, Ox + Tile + Gap, Oy + Tile + Gap, Tile, Tile, Tr, 0x0EA5E9u);
+  } else if (Kind == SharkyIconMacos) {
+    sharky_i32 EyeR = Size / 18;
+    if (EyeR < 2) { EyeR = 2; }
+    SharkyDrawAaCircle (Fb, IcCx - Size / 6, IcCy - Size / 10, EyeR, 0, 0xFFFFFFu);
+    SharkyDrawAaCircle (Fb, IcCx + Size / 6, IcCy - Size / 10, EyeR, 0, 0xFFFFFFu);
+    sharky_i32 BarW = Size / 20;
+    if (BarW < 2) { BarW = 2; }
+    SharkyDrawAaRoundedBox (Fb, IcCx - BarW / 2, IcCy - Size / 10, BarW, Size / 4, (sharky_i64)BarW << 7, 0xFFFFFFu);
+    SharkyDrawAaRoundedBox (Fb, IcCx - Size / 5, IcCy + Size / 5, (Size * 2) / 5, BarW, (sharky_i64)BarW << 7, 0xFFFFFFu);
+  } else if (Kind == SharkyIconAndroid) {
+    sharky_i32 RingR = (Size * 28) / 100;
+    sharky_i32 Thick = Size / 14;
+    if (Thick < 3) { Thick = 3; }
+    SharkyDrawAaCircle (Fb, IcCx, IcCy, RingR, Thick, 0xFFFFFFu);
+    SharkyDrawAaRoundedBox (Fb, IcCx - RingR / 2, IcCy - Thick / 2, RingR, Thick, (sharky_i64)Thick << 7, 0xFFFFFFu);
+    SharkyDrawAaRoundedBox (Fb, IcCx - Thick / 2, IcCy - RingR / 2, Thick, RingR, (sharky_i64)Thick << 7, 0xFFFFFFu);
+  } else if (Kind == SharkyIconRecovery) {
+    sharky_i32 RingR = (Size * 29) / 100;
+    sharky_i32 Thick = Size / 15;
+    if (Thick < 3) { Thick = 3; }
+    SharkyDrawAaCircle (Fb, IcCx, IcCy, RingR, Thick, 0xFED7AAu);
+    SharkyDrawAaRoundedBox (Fb, IcCx - Size / 5, IcCy - Thick / 2, (Size * 2) / 5, Thick, (sharky_i64)Thick << 7, 0xFFFFFFu);
+    SharkyDrawAaRoundedBox (Fb, IcCx - Thick / 2, IcCy - Size / 5, Thick, (Size * 2) / 5, (sharky_i64)Thick << 7, 0xFFFFFFu);
+  } else if (Kind == SharkyIconFastboot) {
+    sharky_i32 OuterR = (Size * 28) / 100;
+    sharky_i32 Thick = Size / 14;
+    if (Thick < 3) { Thick = 3; }
+    SharkyDrawAaCircle (Fb, IcCx, IcCy, OuterR, Thick, 0xD1D1D6u);
+    SharkyDrawAaCircle (Fb, IcCx, IcCy, Size / 10, 0, 0xD1D1D6u);
+  } else {
+    sharky_i32 BarH = Size / 16;
+    if (BarH < 2) { BarH = 2; }
+    SharkyDrawAaRoundedBox (Fb, IcCx - Size / 4, IcCy - Size / 8, Size / 4, BarH, (sharky_i64)BarH << 7, 0xE2E8F0u);
+    SharkyDrawAaRoundedBox (Fb, IcCx, IcCy + Size / 10, Size / 4, BarH, (sharky_i64)BarH << 7, 0x38BDF8u);
+  }
+}
+
+/* Draw one Apple-style pure-black picker tile: rounded #1C1C1E + 1px #3A3A3C focus box,
+ * centered crisp vector squircle icon, and optically centered label below. */
 static inline void
 SharkyDrawCard (
   const SHARKY_FB          *Fb,
@@ -804,100 +987,87 @@ SharkyDrawCard (
   sharky_i64 Rad256 = L->CardRadius256;
   sharky_i64 Bw256  = L->BorderWidth256;
 
-  /* Optional left vertical accent pill SDF parameters (selected card only) */
-  sharky_i64 PillCx256 = (((sharky_i64)(R->X + L->PillInsetX) * 2) + (sharky_i64)L->PillWidth) << 7;
-  sharky_i64 PillCy256 = Cy256;
-  sharky_i64 PillHx256 = (sharky_i64)L->PillWidth << 7;
-  sharky_i64 PillHy256 = (sharky_i64)L->PillHeight << 7;
-  sharky_i64 PillRad256 = PillHx256;
-
-  /* Optional 3px bottom progress hairline tucked cleanly along bottom edge of selected card */
+  /* Optional thin bottom countdown hairline (only when caller explicitly passes > 0) */
   if (ProgressPermille > 1000u) { ProgressPermille = 1000u; }
   sharky_i32 HairInsetX = L->PillInsetX;
   sharky_i32 HairMaxW   = R->W - 2 * HairInsetX;
   if (HairMaxW < 0) { HairMaxW = 0; }
   sharky_i32 HairW = (sharky_i32)(((sharky_i64)HairMaxW * (sharky_i64)ProgressPermille + 500) / 1000);
   sharky_u32 ShowHair = (IsSelected && ProgressPermille > 0u && HairW >= L->HairlineHeight) ? 1u : 0u;
-  sharky_i32 HairGapBot = SharkyScaleI32 (8, L->ScaleNum, L->ScaleDen);
+  sharky_i32 HairGapBot = SharkyScaleI32 (14, L->ScaleNum, L->ScaleDen);
   if (HairGapBot < 4) { HairGapBot = 4; }
   sharky_i32 HairY1 = R->Y + R->H - HairGapBot;
   sharky_i32 HairY0 = HairY1 - L->HairlineHeight;
   sharky_i32 HairX0 = R->X + HairInsetX;
-  sharky_i32 HairX1 = HairX0 + HairW;
   sharky_i64 HairCx256  = ((sharky_i64)HairX0 * 2 + (sharky_i64)HairW) << 7;
   sharky_i64 HairCy256  = ((sharky_i64)HairY0 * 2 + (sharky_i64)L->HairlineHeight) << 7;
   sharky_i64 HairHx256  = (sharky_i64)HairW << 7;
   sharky_i64 HairHy256  = (sharky_i64)L->HairlineHeight << 7;
   sharky_i64 HairRad256 = HairHy256;
 
-  sharky_i32 Y0 = R->Y - 2;
-  sharky_i32 Y1 = R->Y + R->H + 2;
-  sharky_i32 X0 = R->X - 2;
-  sharky_i32 X1 = R->X + R->W + 2;
-  if (X0 < 0) { X0 = 0; }
-  if (Y0 < 0) { Y0 = 0; }
-  if (X1 > (sharky_i32)Fb->Width)  { X1 = (sharky_i32)Fb->Width; }
-  if (Y1 > (sharky_i32)Fb->Height) { Y1 = (sharky_i32)Fb->Height; }
+  sharky_i32 Y0 = (R->Y - 2 < 0) ? 0 : (R->Y - 2);
+  sharky_i32 Y1 = (R->Y + R->H + 2 > (sharky_i32)Fb->Height) ? (sharky_i32)Fb->Height : (R->Y + R->H + 2);
+  sharky_i32 X0 = (R->X - 2 < 0) ? 0 : (R->X - 2);
+  sharky_i32 X1 = (R->X + R->W + 2 > (sharky_i32)Fb->Width)  ? (sharky_i32)Fb->Width  : (R->X + R->W + 2);
 
-  sharky_i32 RadPxCeil = (sharky_i32)((Rad256 + Bw256 + 511) >> 8);
-  sharky_i32 FastY0 = R->Y + RadPxCeil;
-  sharky_i32 FastY1 = R->Y + R->H - RadPxCeil;
-  sharky_i32 FastX0 = R->X + RadPxCeil;
-  sharky_i32 FastX1 = R->X + R->W - RadPxCeil;
-  if (IsSelected) {
-    sharky_i32 PillRight = R->X + L->PillInsetX + L->PillWidth + 2;
-    if (FastX0 < PillRight) { FastX0 = PillRight; }
-  }
-  sharky_u32 BgPx = SharkyPackHex (Fb->Format, BgHex);
+  /* Clear card tile area cleanly to pure black (supports dirty-rect deselection) */
+  if (!IsSelected) {
+    SharkyFillRectSolid (Fb, X0, Y0, X1 - X0, Y1 - Y0, SHARKY_COL_CANVAS);
+  } else {
+    sharky_i32 RadPxCeil = (sharky_i32)((Rad256 + Bw256 + 511) >> 8);
+    sharky_i32 FastY0 = R->Y + RadPxCeil;
+    sharky_i32 FastY1 = R->Y + R->H - RadPxCeil;
+    sharky_i32 FastX0 = R->X + RadPxCeil;
+    sharky_i32 FastX1 = R->X + R->W - RadPxCeil;
+    sharky_u32 BgPx = SharkyPackHex (Fb->Format, BgHex);
 
-  for (sharky_i32 Py = Y0; Py < Y1; Py++) {
-    sharky_u32 *Row = Fb->Pixels + (sharky_usize)Py * (sharky_usize)Fb->Stride;
-    sharky_u32 InFastY = (Py >= FastY0 && Py < FastY1 && (!ShowHair || Py < (HairY0 - 2))) ? 1u : 0u;
-
-    for (sharky_i32 Px = X0; Px < X1; Px++) {
-      if (InFastY && Px >= FastX0 && Px < FastX1) {
-        Row[Px] = BgPx;
-        continue;
-      }
-
-      sharky_i64 D = SharkyRoundedRectSdf256 (Px, Py, Cx256, Cy256, Hx256, Hy256, Rad256);
-      sharky_i32 OuterCov = SharkyClampCov255 (D);
-      if (OuterCov == 0) {
-        Row[Px] = CanvasPx;
-        continue;
-      }
-
-      sharky_u32 Col = SharkyBlendRgb (Fb->Format, CanvasPx, BdHex, (sharky_u32)OuterCov);
-      sharky_i32 InnerCov = SharkyClampCov255 (D + Bw256);
-      if (InnerCov > 0) {
-        Col = SharkyBlendRgb (Fb->Format, Col, BgHex, (sharky_u32)InnerCov);
-
-        if (ShowHair && Py >= (HairY0 - 2) && Py < (HairY1 + 2) && Px >= (HairX0 - 2) && Px < (HairX1 + 2)) {
-          sharky_i64 Hd = SharkyRoundedRectSdf256 (Px, Py, HairCx256, HairCy256, HairHx256, HairHy256, HairRad256);
-          sharky_i32 HairCov = SharkyClampCov255 (Hd);
-          if (HairCov > 0) {
-            sharky_u32 EffCov = ((sharky_u32)HairCov * (sharky_u32)InnerCov + 127u) / 255u;
-            Col = SharkyBlendRgb (Fb->Format, Col, SHARKY_COL_ACCENT, EffCov);
+    for (sharky_i32 Py = Y0; Py < Y1; Py++) {
+      sharky_u32 *Row = Fb->Pixels + (sharky_usize)Py * (sharky_usize)Fb->Stride;
+      sharky_u32 InFastY = (Py >= FastY0 && Py < FastY1 && (!ShowHair || Py < (HairY0 - 2))) ? 1u : 0u;
+      for (sharky_i32 Px = X0; Px < X1; Px++) {
+        if (InFastY && Px >= FastX0 && Px < FastX1) {
+          Row[Px] = BgPx;
+          continue;
+        }
+        sharky_i64 D = SharkyRoundedRectSdf256 (Px, Py, Cx256, Cy256, Hx256, Hy256, Rad256);
+        sharky_i32 OuterCov = SharkyClampCov255 (D);
+        if (OuterCov == 0) {
+          Row[Px] = CanvasPx;
+          continue;
+        }
+        sharky_u32 Col = SharkyBlendRgb (Fb->Format, CanvasPx, BdHex, (sharky_u32)OuterCov);
+        sharky_i32 InnerCov = SharkyClampCov255 (D + Bw256);
+        if (InnerCov > 0) {
+          Col = SharkyBlendRgb (Fb->Format, Col, BgHex, (sharky_u32)InnerCov);
+          if (ShowHair && Py >= (HairY0 - 2) && Py < (HairY1 + 2) && Px >= (HairX0 - 2) && Px < (HairX0 + HairW + 2)) {
+            sharky_i64 Hd = SharkyRoundedRectSdf256 (Px, Py, HairCx256, HairCy256, HairHx256, HairHy256, HairRad256);
+            sharky_i32 HairCov = SharkyClampCov255 (Hd);
+            if (HairCov > 0) {
+              sharky_u32 EffCov = ((sharky_u32)HairCov * (sharky_u32)InnerCov + 127u) / 255u;
+              Col = SharkyBlendRgb (Fb->Format, Col, SHARKY_COL_ACCENT, EffCov);
+            }
           }
         }
-
-        if (IsSelected) {
-          sharky_i64 Pd = SharkyRoundedRectSdf256 (Px, Py, PillCx256, PillCy256, PillHx256, PillHy256, PillRad256);
-          sharky_i32 PillCov = SharkyClampCov255 (Pd);
-          if (PillCov > 0) {
-            sharky_u32 EffCov = ((sharky_u32)PillCov * (sharky_u32)InnerCov + 127u) / 255u;
-            Col = SharkyBlendRgb (Fb->Format, Col, SHARKY_COL_ACCENT, EffCov);
-          }
-        }
+        Row[Px] = Col;
       }
-      Row[Px] = Col;
     }
   }
 
-  /* Draw dynamic Inter Medium label optically centered vertically on the card */
-  sharky_i32 TextX    = R->X + L->TextInsetX;
-  sharky_i32 CenterY  = R->Y + (R->H / 2);
+  /* Draw centered vector squircle OS icon in upper portion of card */
+  sharky_i32 IconSize = (R->W * 54) / 100;
+  if (IconSize < 24) { IconSize = 24; }
+  sharky_i32 IconCx = R->X + R->W / 2;
+  sharky_i32 IconCy = R->Y + (R->H * 39) / 100;
+  SharkyDrawOsIcon (Fb, SharkyClassifyIcon (L->Labels[Index]), IconCx, IconCy, IconSize);
+
+  /* Draw centered Inter Medium label below icon (no bottom hint text) */
   sharky_i32 MaxTextW = R->W - L->TextInsetX - L->TextRightPad;
+  sharky_u32 LabelLen = 0u;
+  while (L->Labels[Index][LabelLen] != '\0') { LabelLen++; }
+  sharky_i32 TextW = (SharkyScaleI32 (SharkyMeasureAscii256 (L->Labels[Index], LabelLen), L->ScaleNum, L->ScaleDen) + 128) >> 8;
+  if (TextW > MaxTextW) { TextW = MaxTextW; }
+  sharky_i32 TextX   = R->X + (R->W - TextW) / 2;
+  sharky_i32 CenterY = R->Y + (R->H * 80) / 100;
   SharkyDrawAsciiString (Fb, L->Labels[Index], TextX, CenterY, MaxTextW, L->ScaleNum, L->ScaleDen, TxHex);
 }
 
