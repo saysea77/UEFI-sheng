@@ -53,11 +53,13 @@ TestRenderResolution (uint32_t Width, uint32_t Height, uint32_t ExtraStride)
   SharkyMenuRenderFull (&FbBgr, 0u, 800u, &LayoutBgr);
   SharkyMenuRenderFull (&FbRgb, 0u, 800u, &LayoutRgb);
 
-  /* Verify layout invariants */
+  /* Verify layout invariants (Apple-style horizontal row) */
   assert (LayoutBgr.TitleRect.X >= 0 && LayoutBgr.TitleRect.X + LayoutBgr.TitleRect.W <= (int32_t)Width);
   assert (LayoutBgr.CardRect[0].X >= 0 && LayoutBgr.CardRect[0].X + LayoutBgr.CardRect[0].W <= (int32_t)Width);
+  assert (LayoutBgr.CardRect[1].X + LayoutBgr.CardRect[1].W <= (int32_t)Width);
+  assert (LayoutBgr.CardRect[0].X + LayoutBgr.CardRect[0].W < LayoutBgr.CardRect[1].X);
+  assert (LayoutBgr.CardRect[0].Y == LayoutBgr.CardRect[1].Y);
   assert (LayoutBgr.CardRect[1].Y + LayoutBgr.CardRect[1].H <= (int32_t)Height);
-  assert (LayoutBgr.CardRect[0].Y + LayoutBgr.CardRect[0].H < LayoutBgr.CardRect[1].Y);
 
   /* Verify BGRX and RGBX produce identical unpacked RGB values at every single pixel */
   uint32_t NonCanvasCount = 0u;
@@ -67,7 +69,7 @@ TestRenderResolution (uint32_t Width, uint32_t Height, uint32_t ExtraStride)
       SharkyUnpackPixel (SharkyPixelBgrx, BufBgr[(size_t)y * Stride + x], &r0, &g0, &b0);
       SharkyUnpackPixel (SharkyPixelRgbx, BufRgb[(size_t)y * Stride + x], &r1, &g1, &b1);
       assert (r0 == r1 && g0 == g1 && b0 == b1);
-      if (r0 != 0x0Bu || g0 != 0x0Du || b0 != 0x12u) {
+      if (r0 != 0x00u || g0 != 0x00u || b0 != 0x00u) {
         NonCanvasCount++;
       }
     }
@@ -609,9 +611,9 @@ TestSingleSlotDualbootAndMultiOs (void)
 
     SharkyMenuRenderDynamic (&Fb, 3u, Labels3, 0u, 500u, &L3);
     assert (L3.ItemCount == 3u);
-    assert (L3.CardRect[0].Y + L3.CardRect[0].H < L3.CardRect[1].Y);
-    assert (L3.CardRect[1].Y + L3.CardRect[1].H < L3.CardRect[2].Y);
-    assert (L3.CardRect[2].Y + L3.CardRect[2].H <= (int32_t)H);
+    assert (L3.CardRect[0].X + L3.CardRect[0].W < L3.CardRect[1].X);
+    assert (L3.CardRect[1].X + L3.CardRect[1].W < L3.CardRect[2].X);
+    assert (L3.CardRect[2].X + L3.CardRect[2].W <= (int32_t)W);
     SharkyMenuRenderCards (&Fb, &L3, 2u, 0u);
     SharkyMenuRenderDynamic (&FbRef, 3u, Labels3, 2u, 0u, NULL);
     assert (memcmp (Buf, Ref, (size_t)W * (size_t)H * sizeof (uint32_t)) == 0);
@@ -619,9 +621,9 @@ TestSingleSlotDualbootAndMultiOs (void)
     SharkyMenuRenderDynamic (&Fb, 4u, Labels4, 0u, 1000u, &L4);
     assert (L4.ItemCount == 4u);
     for (uint32_t i = 0u; i < 3u; i++) {
-      assert (L4.CardRect[i].Y + L4.CardRect[i].H < L4.CardRect[i + 1u].Y);
+      assert (L4.CardRect[i].X + L4.CardRect[i].W < L4.CardRect[i + 1u].X);
     }
-    assert (L4.CardRect[3].Y + L4.CardRect[3].H <= (int32_t)H);
+    assert (L4.CardRect[3].X + L4.CardRect[3].W <= (int32_t)W);
     SharkyMenuRenderCards (&Fb, &L4, 3u, 0u);
     SharkyMenuRenderDynamic (&FbRef, 4u, Labels4, 3u, 0u, NULL);
     assert (memcmp (Buf, Ref, (size_t)W * (size_t)H * sizeof (uint32_t)) == 0);
@@ -629,9 +631,9 @@ TestSingleSlotDualbootAndMultiOs (void)
     SharkyMenuRenderDynamic (&Fb, 6u, Labels6, 1u, 600u, &L6);
     assert (L6.ItemCount == 6u);
     for (uint32_t i = 0u; i < 5u; i++) {
-      assert (L6.CardRect[i].Y + L6.CardRect[i].H < L6.CardRect[i + 1u].Y);
+      assert (L6.CardRect[i].X + L6.CardRect[i].W < L6.CardRect[i + 1u].X);
     }
-    assert (L6.CardRect[5].Y + L6.CardRect[5].H <= (int32_t)H);
+    assert (L6.CardRect[5].X + L6.CardRect[5].W <= (int32_t)W);
     SharkyMenuRenderCards (&Fb, &L6, 4u, 0u);
     SharkyMenuRenderDynamic (&FbRef, 6u, Labels6, 4u, 0u, NULL);
     assert (memcmp (Buf, Ref, (size_t)W * (size_t)H * sizeof (uint32_t)) == 0);
