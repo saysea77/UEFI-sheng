@@ -1355,10 +1355,10 @@ ShengDetectRamGb (VOID)
         UINTN Count = MapSize / DescSize;
         for (UINTN i = 0; i < Count; i++) {
           EFI_MEMORY_DESCRIPTOR *D = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + i * DescSize);
-          if (D->Type == EfiConventionalMemory || D->Type == EfiBootServicesCode ||
-              D->Type == EfiBootServicesData   || D->Type == EfiLoaderCode ||
-              D->Type == EfiLoaderData         || D->Type == EfiRuntimeServicesCode ||
-              D->Type == EfiRuntimeServicesData|| D->Type == EfiACPIReclaimMemory) {
+          if (D->PhysicalStart >= 0x80000000ULL && D->NumberOfPages < (32ULL << 18) &&
+              (D->Type == EfiConventionalMemory || D->Type == EfiBootServicesCode ||
+               D->Type == EfiBootServicesData   || D->Type == EfiLoaderCode ||
+               D->Type == EfiLoaderData)) {
             TotalBytes += D->NumberOfPages * 4096ULL;
           }
         }
@@ -1366,10 +1366,12 @@ ShengDetectRamGb (VOID)
       FreePool (Map);
     }
   }
-  UINT64 TotalGb = (TotalBytes + (1ULL << 30)) >> 30;
-  if (TotalGb >= 14ULL) { return 16U; }
-  if (TotalGb >= 10ULL) { return 12U; }
-  if (TotalGb >= 6ULL)  { return 8U; }
+  /* 12 GiB tablets expose ~10.8..11.9 GiB usable RAM; 16 GiB tablets expose ~14.5..15.9 GiB. */
+  UINT64 TotalMib = TotalBytes >> 20;
+  DEBUG ((DEBUG_ERROR, "[RAM] usable=%Lu MiB\n", TotalMib));
+  if (TotalMib >= 13800ULL) { return 16U; }
+  if (TotalMib >= 9200ULL)  { return 12U; }
+  if (TotalMib >= 5500ULL)  { return 8U; }
 #if defined(SHENG_16GB_MEMORY_MAP)
   return 16U;
 #elif defined(SHENG_12GB_MEMORY_MAP)
@@ -1377,6 +1379,17 @@ ShengDetectRamGb (VOID)
 #else
   return 8U;
 #endif
+}
+
+/* Read ARM64 hardware generic timer in microseconds for jitter-free 60fps animation pacing. */
+STATIC UINT64
+ShengNowUs (VOID)
+{
+  UINT64 Freq = 0, Cnt = 0;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(Freq));
+  __asm__ volatile ("isb\n\tmrs %0, cntpct_el0" : "=r"(Cnt));
+  if (Freq == 0ULL) { Freq = 19200000ULL; }
+  return (Cnt * 1000000ULL) / Freq;
 }
 
 /* Smooth ease-out cubic approximation in 0..256 fixed point: t -> 256 - ((256-t)^3 >> 16). */
@@ -1680,13 +1693,14 @@ ShengShowDynamicBootMenu (
       }
     }
 
-    /* 3. Smooth dirty-rect animations (highlight slide + radial fan expand/collapse) */
+    /* 3. Smooth dirty-rect animations (60fps-paced highlight slide + radial fan expand/collapse) */
     if (UseGop && (NeedAnimateCard || NeedAnimateFan)) {
       INT32  TargetHlY256 = Layout.CardRect[SelectedOs].Y << 8;
       UINT32 TargetFanP   = TargetFanOpen ? 256U : 0U;
-      UINT32 Frames       = ((FromHlY256 != TargetHlY256) || (FromFanProg != TargetFanP)) ? 8U : 1U;
+      UINT32 Frames       = ((FromHlY256 != TargetHlY256) || (FromFanProg != TargetFanP)) ? 12U : 1U;
 
       for (UINT32 f = 1U; f <= Frames; f++) {
+        UINT64 FrameT0 = ShengNowUs ();
         UINT32 T256 = (Frames == 1U) ? 256U : ShengEaseOut256 ((f * 256U) / Frames);
         if (NeedAnimateCard) {
           CurHlY256 = FromHlY256 + (INT32)(((INT64)(TargetHlY256 - FromHlY256) * (INT64)T256) >> 8);
@@ -1700,7 +1714,10 @@ ShengShowDynamicBootMenu (
           ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.FanDirtyBounds);
         }
         if (f < Frames) {
-          gBS->Stall (12000); /* ~12ms per frame */
+          UINT64 ElapsedUs = ShengNowUs () - FrameT0;
+          if (ElapsedUs < 14000ULL) {
+            gBS->Stall ((UINTN)(14000ULL - ElapsedUs)); /* target ~70fps smooth pacing */
+          }
         }
       }
       CurHlY256 = TargetHlY256;

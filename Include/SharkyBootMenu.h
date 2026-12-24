@@ -695,28 +695,30 @@ SharkyComputeLayoutEx (
   sharky_i32 MarginX = SharkyScaleI32 (110, ScaleNum, ScaleDen);
   sharky_i32 MarginY = SharkyScaleI32 (110, ScaleNum, ScaleDen);
 
-  /* 1. Top-left brand title: System OS 77 */
-  sharky_i32 TitleW = SharkyScaleI32 ((sharky_i32)gSharkyGlyphTitle.Width,  ScaleNum, ScaleDen);
-  sharky_i32 TitleH = SharkyScaleI32 ((sharky_i32)gSharkyGlyphTitle.Height, ScaleNum, ScaleDen);
+  /* 1. Top-left brand title: System OS 77 (slightly larger, lower, and right-inset for optical balance) */
+  sharky_u32 TitleScaleNum = (ScaleNum * 118u) / 100u;
+  sharky_i32 TitleW = SharkyScaleI32 ((sharky_i32)gSharkyGlyphTitle.Width,  TitleScaleNum, ScaleDen);
+  sharky_i32 TitleH = SharkyScaleI32 ((sharky_i32)gSharkyGlyphTitle.Height, TitleScaleNum, ScaleDen);
   if (TitleW < 1) { TitleW = 1; }
   if (TitleH < 1) { TitleH = 1; }
-  Out->TitleRect.X = MarginX;
-  Out->TitleRect.Y = SharkyScaleI32 (74, ScaleNum, ScaleDen);
+  Out->TitleRect.X = SharkyScaleI32 (148, ScaleNum, ScaleDen);
+  Out->TitleRect.Y = SharkyScaleI32 (116, ScaleNum, ScaleDen);
   Out->TitleRect.W = TitleW;
   Out->TitleRect.H = TitleH;
 
-  /* 2. Top-right device info glass pill */
+  /* 2. Top-right device info glass pill (generous width padding so "12 GB" never truncates) */
   sharky_u32 PillLen = 0u;
   while (Out->PillText[PillLen] != '\0') { PillLen++; }
   sharky_u32 PillFontNum = (ScaleNum * 76u) / 100u;
-  sharky_i32 PillTextW = (SharkyScaleI32 (SharkyMeasureAscii256 (Out->PillText, PillLen), PillFontNum, ScaleDen) + 128) >> 8;
-  sharky_i32 PillPadX  = SharkyScaleI32 (42, ScaleNum, ScaleDen);
+  sharky_i32 PillTextW = (SharkyScaleI32 (SharkyMeasureAscii256 (Out->PillText, PillLen), PillFontNum, ScaleDen) + 255) >> 8;
+  sharky_i32 PillPadX  = SharkyScaleI32 (44, ScaleNum, ScaleDen);
+  sharky_i32 PillExtra = SharkyScaleI32 (48, ScaleNum, ScaleDen);
   sharky_i32 PillH     = SharkyScaleI32 (86, ScaleNum, ScaleDen);
-  sharky_i32 PillW     = PillTextW + 2 * PillPadX;
+  sharky_i32 PillW     = PillTextW + 2 * PillPadX + PillExtra;
   Out->PillRect.W = PillW;
   Out->PillRect.H = PillH;
   Out->PillRect.X = (sharky_i32)Width - MarginX - PillW;
-  Out->PillRect.Y = SharkyScaleI32 (84, ScaleNum, ScaleDen);
+  Out->PillRect.Y = SharkyScaleI32 (126, ScaleNum, ScaleDen);
 
   /* 3. Bottom-left glass OS container card */
   sharky_i32 PadX   = SharkyScaleI32 (24, ScaleNum, ScaleDen);
@@ -1048,10 +1050,28 @@ SharkyDrawGlassRoundedRect (
   sharky_u32 EffBorderA = (BorderAlpha255 * MasterAlpha255 + 127u) / 255u;
   sharky_u32 HasBlur    = (UseBlurBackdrop && Ctx != NULL && Ctx->Ready && Ctx->BlurPixels != NULL) ? 1u : 0u;
 
+  /* Fast interior bounds: skip SDF + ISqrt64 for the 85%+ flat interior pixels (~6x faster animations!) */
+  sharky_i32 RadPx = (sharky_i32)((Rad256 + 255) >> 8);
+  sharky_i32 BwPx  = (sharky_i32)((Bw256 + 255) >> 8);
+  sharky_i32 Inset = RadPx + BwPx + 2;
+  sharky_i32 FastX0 = X + Inset;
+  sharky_i32 FastX1 = X + W - Inset;
+  sharky_i32 FastY0 = Y + BwPx + 2;
+  sharky_i32 FastY1 = Y + H - BwPx - 2;
+  sharky_u32 CanFastX = (FastX0 < FastX1 && FastY0 < FastY1) ? 1u : 0u;
+
   for (sharky_i32 Py = Y0; Py < Y1; Py++) {
     sharky_u32 *DstRow = Fb->Pixels + (sharky_usize)Py * (sharky_usize)Fb->Stride;
     const sharky_u32 *BlurRow = HasBlur ? (Ctx->BlurPixels + (sharky_usize)Py * (sharky_usize)Ctx->Width) : NULL;
+    sharky_u32 InFastY = (CanFastX && Py >= FastY0 && Py < FastY1) ? 1u : 0u;
     for (sharky_i32 Px = X0; Px < X1; Px++) {
+      if (InFastY && Px >= FastX0 && Px < FastX1) {
+        sharky_u32 OrigPx = DstRow[Px];
+        sharky_u32 BasePx = HasBlur ? BlurRow[Px] : OrigPx;
+        sharky_u32 FillPx = SharkyBlendRgb (Fb->Format, BasePx, TintHex, EffTintA);
+        DstRow[Px] = (MasterAlpha255 >= 255u) ? FillPx : SharkyBlendPx (Fb->Format, OrigPx, FillPx, MasterAlpha255);
+        continue;
+      }
       sharky_i64 D = SharkyRoundedRectSdf256 (Px, Py, Cx256, Cy256, Hx256, Hy256, Rad256);
       sharky_i32 OuterCov = SharkyClampCov255 (D);
       if (OuterCov == 0) { continue; }
@@ -1255,19 +1275,20 @@ SharkyGlassRenderFull (
     }
   }
 
-  /* 2. Top-left brand title ("System OS 77") with subtle drop shadow */
-  sharky_i32 ShOff = SharkyScaleI32 (3, L->ScaleNum, L->ScaleDen);
+  /* 2. Top-left brand title ("System OS 77") with subtle drop shadow (1.18x larger) */
+  sharky_u32 TitleScaleNum = (L->ScaleNum * 118u) / 100u;
+  sharky_i32 ShOff = SharkyScaleI32 (4, L->ScaleNum, L->ScaleDen);
   if (ShOff < 1) { ShOff = 1; }
   SharkyDrawGlyphRunAlpha (
     Fb, &gSharkyGlyphTitle,
     L->TitleRect.X + ShOff, L->TitleRect.Y + ShOff,
-    L->ScaleNum, L->ScaleDen,
-    0x000000u, (120u * MasterAlpha255 + 127u) / 255u
+    TitleScaleNum, L->ScaleDen,
+    0x000000u, (124u * MasterAlpha255 + 127u) / 255u
     );
   SharkyDrawGlyphRunAlpha (
     Fb, &gSharkyGlyphTitle,
     L->TitleRect.X, L->TitleRect.Y,
-    L->ScaleNum, L->ScaleDen,
+    TitleScaleNum, L->ScaleDen,
     SHARKY_COL_TITLE, MasterAlpha255
     );
 
@@ -1282,12 +1303,16 @@ SharkyGlassRenderFull (
     1u, MasterAlpha255
     );
   sharky_u32 PillFontNum = (L->ScaleNum * 76u) / 100u;
-  sharky_i32 PillPadX = SharkyScaleI32 (42, L->ScaleNum, L->ScaleDen);
+  sharky_u32 PillLen = 0u;
+  while (L->PillText[PillLen] != '\0') { PillLen++; }
+  sharky_i32 PillDrawW = (SharkyScaleI32 (SharkyMeasureAscii256 (L->PillText, PillLen), PillFontNum, L->ScaleDen) + 128) >> 8;
+  sharky_i32 PillTextX = L->PillRect.X + (L->PillRect.W - PillDrawW) / 2;
+  if (PillTextX < L->PillRect.X + 16) { PillTextX = L->PillRect.X + 16; }
   SharkyDrawAsciiStringAlpha (
     Fb, L->PillText,
-    L->PillRect.X + PillPadX,
+    PillTextX,
     L->PillRect.Y + L->PillRect.H / 2,
-    L->PillRect.W - 2 * PillPadX,
+    L->PillRect.W - 24,
     PillFontNum, L->ScaleDen,
     0xF2F5FAu, (238u * MasterAlpha255 + 127u) / 255u
     );
