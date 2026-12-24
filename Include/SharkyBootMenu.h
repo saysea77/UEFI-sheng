@@ -695,18 +695,18 @@ SharkyComputeLayoutEx (
   sharky_i32 MarginX = SharkyScaleI32 (110, ScaleNum, ScaleDen);
   sharky_i32 MarginY = SharkyScaleI32 (110, ScaleNum, ScaleDen);
 
-  /* 1. Top-left brand title: System OS 77 (slightly larger, lower, and right-inset for optical balance) */
+  /* 1. Top-left brand title: System OS 77 (1.18x larger, lowered to Y=242, right-inset X=188) */
   sharky_u32 TitleScaleNum = (ScaleNum * 118u) / 100u;
   sharky_i32 TitleW = SharkyScaleI32 ((sharky_i32)gSharkyGlyphTitle.Width,  TitleScaleNum, ScaleDen);
   sharky_i32 TitleH = SharkyScaleI32 ((sharky_i32)gSharkyGlyphTitle.Height, TitleScaleNum, ScaleDen);
   if (TitleW < 1) { TitleW = 1; }
   if (TitleH < 1) { TitleH = 1; }
-  Out->TitleRect.X = SharkyScaleI32 (148, ScaleNum, ScaleDen);
-  Out->TitleRect.Y = SharkyScaleI32 (116, ScaleNum, ScaleDen);
+  Out->TitleRect.X = SharkyScaleI32 (188, ScaleNum, ScaleDen);
+  Out->TitleRect.Y = SharkyScaleI32 (242, ScaleNum, ScaleDen);
   Out->TitleRect.W = TitleW;
   Out->TitleRect.H = TitleH;
 
-  /* 2. Top-right device info glass pill (generous width padding so "12 GB" never truncates) */
+  /* 2. Top-right device info glass pill (closer to top-right corner, generous width so never truncates) */
   sharky_u32 PillLen = 0u;
   while (Out->PillText[PillLen] != '\0') { PillLen++; }
   sharky_u32 PillFontNum = (ScaleNum * 76u) / 100u;
@@ -715,10 +715,11 @@ SharkyComputeLayoutEx (
   sharky_i32 PillExtra = SharkyScaleI32 (48, ScaleNum, ScaleDen);
   sharky_i32 PillH     = SharkyScaleI32 (86, ScaleNum, ScaleDen);
   sharky_i32 PillW     = PillTextW + 2 * PillPadX + PillExtra;
+  sharky_i32 PillMarginR = SharkyScaleI32 (76, ScaleNum, ScaleDen);
   Out->PillRect.W = PillW;
   Out->PillRect.H = PillH;
-  Out->PillRect.X = (sharky_i32)Width - MarginX - PillW;
-  Out->PillRect.Y = SharkyScaleI32 (126, ScaleNum, ScaleDen);
+  Out->PillRect.X = (sharky_i32)Width - PillMarginR - PillW;
+  Out->PillRect.Y = SharkyScaleI32 (84, ScaleNum, ScaleDen);
 
   /* 3. Bottom-left glass OS container card */
   sharky_i32 PadX   = SharkyScaleI32 (24, ScaleNum, ScaleDen);
@@ -1107,25 +1108,25 @@ SharkyGlassRenderCardArea (
   if (Fb == NULL || L == NULL || L->ItemCount == 0u) { return; }
   SharkyCopyBgRegion (Fb, Ctx, &L->CardsBounds);
 
-  /* Container frosted glass card */
+  /* Container frosted glass card (ultra-transparent liquid glass base, ~20% dark tint) */
   SharkyDrawGlassRoundedRect (
     Fb, Ctx,
     L->CardContainer.X, L->CardContainer.Y, L->CardContainer.W, L->CardContainer.H,
     L->ContainerRadius256, L->BorderWidth256,
-    SHARKY_COL_GLASS_DARK, 138u,
-    SHARKY_COL_WHITE, 72u,
+    SHARKY_COL_GLASS_DARK, 52u,
+    SHARKY_COL_WHITE, 78u,
     1u, MasterAlpha255
     );
 
-  /* Sliding selection glass pill */
+  /* Sliding selection glass pill (slightly brighter & crisper than base glass for clear contrast) */
   if (Selected >= 0 && (sharky_u32)Selected < L->ItemCount) {
     sharky_i32 Hy = (HighlightY256 >= 0) ? ((HighlightY256 + 128) >> 8) : L->CardRect[Selected].Y;
     SharkyDrawGlassRoundedRect (
       Fb, Ctx,
       L->CardRect[0].X, Hy, L->CardRect[0].W, L->RowH,
       L->RowRadius256, L->BorderWidth256,
-      SHARKY_COL_WHITE, 46u,
-      SHARKY_COL_WHITE, 102u,
+      SHARKY_COL_WHITE, 36u,
+      SHARKY_COL_WHITE, 122u,
       0u, MasterAlpha255
       );
   }
@@ -1209,9 +1210,9 @@ SharkyGlassRenderFanArea (
         CurX, CurY, T->W, T->H,
         Rad256, L->BorderWidth256,
         IsHl ? SHARKY_COL_WHITE : SHARKY_COL_GLASS_PILL,
-        IsHl ? 60u : 150u,
+        IsHl ? 48u : 56u,
         SHARKY_COL_WHITE,
-        IsHl ? 148u : 88u,
+        IsHl ? 142u : 84u,
         1u, FanAlpha
         );
 
@@ -1234,9 +1235,9 @@ SharkyGlassRenderFanArea (
     L->GearRect.X, L->GearRect.Y, L->GearRect.W, L->GearRect.H,
     GearRad256, L->BorderWidth256,
     GearActive ? SHARKY_COL_WHITE : SHARKY_COL_GLASS_DARK,
-    GearActive ? 64u : 138u,
+    GearActive ? 48u : 56u,
     SHARKY_COL_WHITE,
-    GearActive ? 172u : 74u,
+    GearActive ? 156u : 82u,
     1u, MasterAlpha255
     );
   SharkyDrawMonoIcon (
@@ -1292,14 +1293,14 @@ SharkyGlassRenderFull (
     SHARKY_COL_TITLE, MasterAlpha255
     );
 
-  /* 3. Top-right device info glass pill */
+  /* 3. Top-right device info glass pill (ultra-transparent glass) */
   sharky_i64 PillRad256 = ((sharky_i64)L->PillRect.H << 7);
   SharkyDrawGlassRoundedRect (
     Fb, Ctx,
     L->PillRect.X, L->PillRect.Y, L->PillRect.W, L->PillRect.H,
     PillRad256, L->BorderWidth256,
-    SHARKY_COL_GLASS_PILL, 138u,
-    SHARKY_COL_WHITE, 66u,
+    SHARKY_COL_GLASS_PILL, 56u,
+    SHARKY_COL_WHITE, 78u,
     1u, MasterAlpha255
     );
   sharky_u32 PillFontNum = (L->ScaleNum * 76u) / 100u;

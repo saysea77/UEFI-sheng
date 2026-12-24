@@ -1616,7 +1616,6 @@ ShengShowDynamicBootMenu (
         TargetFanOpen  = !FanOpen;
         FocusMode      = TargetFanOpen ? 2U : 0U;
         NeedAnimateFan = TRUE;
-        NeedAnimateCard = TRUE;
       } else if (Hit == SHARKY_HIT_FASTBOOT && FastbootIdx != 0xFFFFFFFFU) {
         ChosenReturnIdx = FastbootIdx;
         goto chosen;
@@ -1627,7 +1626,6 @@ ShengShowDynamicBootMenu (
         TargetFanOpen   = FALSE;
         FocusMode       = 0U;
         NeedAnimateFan  = TRUE;
-        NeedAnimateCard = TRUE;
       }
     }
 
@@ -1704,7 +1702,7 @@ ShengShowDynamicBootMenu (
         UINT32 T256 = (Frames == 1U) ? 256U : ShengEaseOut256 ((f * 256U) / Frames);
         if (NeedAnimateCard) {
           CurHlY256 = FromHlY256 + (INT32)(((INT64)(TargetHlY256 - FromHlY256) * (INT64)T256) >> 8);
-          SharkyGlassRenderCardArea (&Fb, &Glass, &Layout, (FocusMode == 0U) ? (INT32)SelectedOs : -1, CurHlY256, 255U);
+          SharkyGlassRenderCardArea (&Fb, &Glass, &Layout, (INT32)SelectedOs, CurHlY256, 255U);
           ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.CardsBounds);
         }
         if (NeedAnimateFan) {
