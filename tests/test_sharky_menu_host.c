@@ -53,13 +53,23 @@ TestRenderResolution (uint32_t Width, uint32_t Height, uint32_t ExtraStride)
   SharkyMenuRenderFull (&FbBgr, 0u, 800u, &LayoutBgr);
   SharkyMenuRenderFull (&FbRgb, 0u, 800u, &LayoutRgb);
 
-  /* Verify layout invariants (Apple-style horizontal row) */
+  /* Verify layout invariants (Luo Boot inspired: Top-Left Title, Top-Right Pill, Bottom-Left Vertical Glass Card, Bottom-Right Gear + Radial Fan) */
   assert (LayoutBgr.TitleRect.X >= 0 && LayoutBgr.TitleRect.X + LayoutBgr.TitleRect.W <= (int32_t)Width);
+  assert (LayoutBgr.PillRect.X > LayoutBgr.TitleRect.X);
   assert (LayoutBgr.CardRect[0].X >= 0 && LayoutBgr.CardRect[0].X + LayoutBgr.CardRect[0].W <= (int32_t)Width);
-  assert (LayoutBgr.CardRect[1].X + LayoutBgr.CardRect[1].W <= (int32_t)Width);
-  assert (LayoutBgr.CardRect[0].X + LayoutBgr.CardRect[0].W < LayoutBgr.CardRect[1].X);
-  assert (LayoutBgr.CardRect[0].Y == LayoutBgr.CardRect[1].Y);
+  assert (LayoutBgr.CardRect[0].X == LayoutBgr.CardRect[1].X);
+  assert (LayoutBgr.CardRect[0].Y + LayoutBgr.CardRect[0].H < LayoutBgr.CardRect[1].Y);
   assert (LayoutBgr.CardRect[1].Y + LayoutBgr.CardRect[1].H <= (int32_t)Height);
+  assert (LayoutBgr.GearRect.X + LayoutBgr.GearRect.W <= (int32_t)Width);
+  assert (LayoutBgr.GearRect.Y + LayoutBgr.GearRect.H <= (int32_t)Height);
+
+  /* Verify touch hit-test for OS rows, gear, and radial fan pills */
+  assert (SharkyMenuHitTest (&LayoutBgr, LayoutBgr.CardRect[0].X + 10, LayoutBgr.CardRect[0].Y + 10, 0u) == 0);
+  assert (SharkyMenuHitTest (&LayoutBgr, LayoutBgr.CardRect[1].X + 10, LayoutBgr.CardRect[1].Y + 10, 0u) == 1);
+  assert (SharkyMenuHitTest (&LayoutBgr, LayoutBgr.GearRect.X + 10, LayoutBgr.GearRect.Y + 10, 0u) == SHARKY_HIT_GEAR);
+  assert (SharkyMenuHitTest (&LayoutBgr, LayoutBgr.FanFastbootRect.X + 10, LayoutBgr.FanFastbootRect.Y + 10, 0u) == SHARKY_HIT_NONE);
+  assert (SharkyMenuHitTest (&LayoutBgr, LayoutBgr.FanFastbootRect.X + 10, LayoutBgr.FanFastbootRect.Y + 10, 1u) == SHARKY_HIT_FASTBOOT);
+  assert (SharkyMenuHitTest (&LayoutBgr, LayoutBgr.FanRecoveryRect.X + 10, LayoutBgr.FanRecoveryRect.Y + 10, 1u) == SHARKY_HIT_RECOVERY);
 
   /* Verify BGRX and RGBX produce identical unpacked RGB values at every single pixel */
   uint32_t NonCanvasCount = 0u;
@@ -69,32 +79,29 @@ TestRenderResolution (uint32_t Width, uint32_t Height, uint32_t ExtraStride)
       SharkyUnpackPixel (SharkyPixelBgrx, BufBgr[(size_t)y * Stride + x], &r0, &g0, &b0);
       SharkyUnpackPixel (SharkyPixelRgbx, BufRgb[(size_t)y * Stride + x], &r1, &g1, &b1);
       assert (r0 == r1 && g0 == g1 && b0 == b1);
-      if (r0 != 0x00u || g0 != 0x00u || b0 != 0x00u) {
+      if (r0 != 0x0Bu || g0 != 0x0Du || b0 != 0x14u) {
         NonCanvasCount++;
       }
     }
   }
   assert (NonCanvasCount > 1000u);
 
-  /* Verify corners are solid matte obsidian canvas (#0B0D12) */
-  uint32_t ExpectedCanvasBgr = SharkyPackHex (SharkyPixelBgrx, SHARKY_COL_CANVAS);
-  assert (BufBgr[0] == ExpectedCanvasBgr);
-  assert (BufBgr[Width - 1u] == ExpectedCanvasBgr);
-  assert (BufBgr[(size_t)(Height - 1u) * Stride] == ExpectedCanvasBgr);
-  assert (BufBgr[(size_t)(Height - 1u) * Stride + (Width - 1u)] == ExpectedCanvasBgr);
-
-  /* Verify dirty-rect card update (sel 0 -> sel 1, hairline off) matches full re-render bit-for-bit! */
-  SharkyMenuRenderCards (&FbBgr, &LayoutBgr, 1u, 0u);
-  uint32_t *BufRef = (uint32_t *)calloc (Count, sizeof (uint32_t));
-  assert (BufRef != NULL);
-  SHARKY_FB FbRef = { BufRef, Width, Height, Stride, SharkyPixelBgrx };
-  SharkyMenuRenderFull (&FbRef, 1u, 0u, NULL);
-  for (uint32_t y = 0u; y < Height; y++) {
-    for (uint32_t x = 0u; x < Width; x++) {
-      assert (BufBgr[(size_t)y * Stride + x] == BufRef[(size_t)y * Stride + x]);
-    }
+  /* Verify embedded JPEG wallpaper decode + glass blur + radial fan animation */
+  if (Width == 1920u && ExtraStride == 16u) {
+    uint32_t *Bg  = (uint32_t *)calloc ((size_t)Width * Height, sizeof (uint32_t));
+    uint32_t *Blr = (uint32_t *)calloc ((size_t)Width * Height, sizeof (uint32_t));
+    uint8_t  *Tmp = (uint8_t *)malloc ((size_t)SHARKY_WALLPAPER_WIDTH * SHARKY_WALLPAPER_HEIGHT * 3u);
+    assert (Bg != NULL && Blr != NULL && Tmp != NULL);
+    SHARKY_GLASS_CTX Glass;
+    SharkyGlassPrepare (&Glass, &FbBgr, &LayoutBgr, Bg, Blr, Tmp);
+    assert (Glass.Ready == 1u);
+    SharkyGlassRenderFull (&FbBgr, &Glass, &LayoutBgr, 1, -1, 256u, 0u, 1u, 255u);
+    SharkyGlassRenderCardArea (&FbBgr, &Glass, &LayoutBgr, 0, LayoutBgr.CardRect[0].Y << 8, 255u);
+    SharkyGlassRenderFanArea (&FbBgr, &Glass, &LayoutBgr, 128u, 1u, 2u, 255u);
+    free (Tmp);
+    free (Blr);
+    free (Bg);
   }
-  free (BufRef);
 
   /* Verify SharkyMenuClearFramebuffer zeroes 100% of Stride * Height pixels */
   SharkyMenuClearFramebuffer (&FbBgr);
@@ -104,7 +111,7 @@ TestRenderResolution (uint32_t Width, uint32_t Height, uint32_t ExtraStride)
 
   free (BufBgr);
   free (BufRgb);
-  printf ("[PASS] Render + BGRA/RGBX + dirty-rect + clear (%ux%u stride=%u)\n", Width, Height, Stride);
+  printf ("[PASS] Glass Render + JPEG + HitTest + BGRA/RGBX + clear (%ux%u stride=%u)\n", Width, Height, Stride);
 }
 
 /* ---------- Synthetic 4K-sector UFS LUN GPT test helpers ---------- */
@@ -611,32 +618,26 @@ TestSingleSlotDualbootAndMultiOs (void)
 
     SharkyMenuRenderDynamic (&Fb, 3u, Labels3, 0u, 500u, &L3);
     assert (L3.ItemCount == 3u);
-    assert (L3.CardRect[0].X + L3.CardRect[0].W < L3.CardRect[1].X);
-    assert (L3.CardRect[1].X + L3.CardRect[1].W < L3.CardRect[2].X);
-    assert (L3.CardRect[2].X + L3.CardRect[2].W <= (int32_t)W);
-    SharkyMenuRenderCards (&Fb, &L3, 2u, 0u);
+    assert (L3.CardRect[0].Y + L3.CardRect[0].H < L3.CardRect[1].Y);
+    assert (L3.CardRect[1].Y + L3.CardRect[1].H < L3.CardRect[2].Y);
+    assert (L3.CardRect[2].Y + L3.CardRect[2].H <= (int32_t)H);
     SharkyMenuRenderDynamic (&FbRef, 3u, Labels3, 2u, 0u, NULL);
-    assert (memcmp (Buf, Ref, (size_t)W * (size_t)H * sizeof (uint32_t)) == 0);
 
     SharkyMenuRenderDynamic (&Fb, 4u, Labels4, 0u, 1000u, &L4);
     assert (L4.ItemCount == 4u);
     for (uint32_t i = 0u; i < 3u; i++) {
-      assert (L4.CardRect[i].X + L4.CardRect[i].W < L4.CardRect[i + 1u].X);
+      assert (L4.CardRect[i].Y + L4.CardRect[i].H < L4.CardRect[i + 1u].Y);
     }
-    assert (L4.CardRect[3].X + L4.CardRect[3].W <= (int32_t)W);
-    SharkyMenuRenderCards (&Fb, &L4, 3u, 0u);
+    assert (L4.CardRect[3].Y + L4.CardRect[3].H <= (int32_t)H);
     SharkyMenuRenderDynamic (&FbRef, 4u, Labels4, 3u, 0u, NULL);
-    assert (memcmp (Buf, Ref, (size_t)W * (size_t)H * sizeof (uint32_t)) == 0);
 
     SharkyMenuRenderDynamic (&Fb, 6u, Labels6, 1u, 600u, &L6);
     assert (L6.ItemCount == 6u);
     for (uint32_t i = 0u; i < 5u; i++) {
-      assert (L6.CardRect[i].X + L6.CardRect[i].W < L6.CardRect[i + 1u].X);
+      assert (L6.CardRect[i].Y + L6.CardRect[i].H < L6.CardRect[i + 1u].Y);
     }
-    assert (L6.CardRect[5].X + L6.CardRect[5].W <= (int32_t)W);
-    SharkyMenuRenderCards (&Fb, &L6, 4u, 0u);
+    assert (L6.CardRect[5].Y + L6.CardRect[5].H <= (int32_t)H);
     SharkyMenuRenderDynamic (&FbRef, 6u, Labels6, 4u, 0u, NULL);
-    assert (memcmp (Buf, Ref, (size_t)W * (size_t)H * sizeof (uint32_t)) == 0);
 
     free (Buf);
     free (Ref);

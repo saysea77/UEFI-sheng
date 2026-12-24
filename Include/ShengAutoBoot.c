@@ -19,6 +19,7 @@
 #include "SharkyBootMenu.h"
 #include "SharkyBootConfig.h"
 #include "SharkySlotCore.h"
+#include "ShengTouchUefi.h"
 
 /* 4-arg ARM SMCCC 1.1 SMC helper for Qualcomm SCM (SDI disable + TCSR dload clear) */
 STATIC UINT64 __attribute__((noinline))
@@ -398,9 +399,21 @@ ShengPresentMenu (
                    );
     }
   } else {
-    UINT8 *StartAddr = (UINT8 *)(Fb->Pixels + (UINTN)Y0 * (UINTN)Fb->Stride);
-    UINTN  FlushBytes = (UINTN)H * (UINTN)Fb->Stride * sizeof (UINT32);
-    WriteBackDataCacheRange (StartAddr, FlushBytes);
+    UINT32 *HwFb = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
+    if (HwFb != NULL && Fb->Pixels != HwFb) {
+      UINTN RowBytes = (UINTN)W * sizeof (UINT32);
+      for (INT32 Row = 0; Row < H; Row++) {
+        UINTN Off = (UINTN)(Y0 + Row) * (UINTN)Fb->Stride + (UINTN)X0;
+        CopyMem (HwFb + Off, Fb->Pixels + Off, RowBytes);
+      }
+      UINT8 *StartAddr = (UINT8 *)(HwFb + (UINTN)Y0 * (UINTN)Fb->Stride);
+      UINTN  FlushBytes = (UINTN)H * (UINTN)Fb->Stride * sizeof (UINT32);
+      WriteBackDataCacheRange (StartAddr, FlushBytes);
+    } else {
+      UINT8 *StartAddr = (UINT8 *)(Fb->Pixels + (UINTN)Y0 * (UINTN)Fb->Stride);
+      UINTN  FlushBytes = (UINTN)H * (UINTN)Fb->Stride * sizeof (UINT32);
+      WriteBackDataCacheRange (StartAddr, FlushBytes);
+    }
   }
 }
 
@@ -1319,7 +1332,57 @@ ShengFindBestEfiInDir (IN EFI_FILE_PROTOCOL *Dir, OUT CHAR8 *OutFileName, IN UIN
   return (BestScore > 0U);
 }
 
-/* Full-screen GOP Sharky Boot Menu using dynamic Inter ASCII labels. */
+/* Detect installed RAM capacity in GiB for top-right device info pill (8 / 12 / 16 GB). */
+STATIC UINT32
+ShengDetectRamGb (VOID)
+{
+  UINTN MapSize = 0, MapKey = 0, DescSize = 0;
+  UINT32 DescVer = 0;
+  UINT64 TotalBytes = 0;
+  if (gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize, &DescVer) == EFI_BUFFER_TOO_SMALL && MapSize > 0) {
+    MapSize += 4096U;
+    EFI_MEMORY_DESCRIPTOR *Map = AllocatePool (MapSize);
+    if (Map != NULL) {
+      if (!EFI_ERROR (gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescSize, &DescVer)) && DescSize > 0) {
+        UINTN Count = MapSize / DescSize;
+        for (UINTN i = 0; i < Count; i++) {
+          EFI_MEMORY_DESCRIPTOR *D = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + i * DescSize);
+          if (D->Type == EfiConventionalMemory || D->Type == EfiBootServicesCode ||
+              D->Type == EfiBootServicesData   || D->Type == EfiLoaderCode ||
+              D->Type == EfiLoaderData         || D->Type == EfiRuntimeServicesCode ||
+              D->Type == EfiRuntimeServicesData|| D->Type == EfiACPIReclaimMemory) {
+            TotalBytes += D->NumberOfPages * 4096ULL;
+          }
+        }
+      }
+      FreePool (Map);
+    }
+  }
+  UINT64 TotalGb = (TotalBytes + (1ULL << 30)) >> 30;
+  if (TotalGb >= 14ULL) { return 16U; }
+  if (TotalGb >= 10ULL) { return 12U; }
+  if (TotalGb >= 6ULL)  { return 8U; }
+#if defined(SHENG_16GB_MEMORY_MAP)
+  return 16U;
+#elif defined(SHENG_12GB_MEMORY_MAP)
+  return 12U;
+#else
+  return 8U;
+#endif
+}
+
+/* Smooth ease-out cubic approximation in 0..256 fixed point: t -> 256 - ((256-t)^3 >> 16). */
+STATIC UINT32
+ShengEaseOut256 (UINT32 T256)
+{
+  if (T256 >= 256U) { return 256U; }
+  UINT64 Inv = (UINT64)(256U - T256);
+  UINT64 Cube = (Inv * Inv * Inv) >> 16;
+  return (Cube >= 256ULL) ? 0U : (UINT32)(256ULL - Cube);
+}
+
+/* Full-screen GOP System OS77 Glass Boot Menu with embedded wallpaper, sliding highlight,
+ * radial fan-out Fastboot/Recovery gear menu, NT36532E touch + hardware key dual input. */
 STATIC UINT32
 ShengShowDynamicBootMenu (
   IN CONST SHARKY_MENU_ITEM *Items,
@@ -1342,9 +1405,38 @@ ShengShowDynamicBootMenu (
     return DefaultIndex;
   }
 
-  CONST CHAR8 *LabelPtrs[SHARKY_MENU_MAX_ITEMS];
-  for (UINT32 I = 0U; I < ItemCount && I < SHARKY_MENU_MAX_ITEMS; I++) {
-    LabelPtrs[I] = Items[I].Label;
+  /* Split OS items (displayed in bottom-left glass card) from Recovery/Fastboot (bottom-right gear radial fan). */
+  UINT32 OsIndices[SHARKY_MENU_MAX_ITEMS];
+  CONST CHAR8 *OsLabels[SHARKY_MENU_MAX_ITEMS];
+  UINT32 OsCount = 0U;
+  UINT32 RecoveryIdx = 0xFFFFFFFFU;
+  UINT32 FastbootIdx = 0xFFFFFFFFU;
+
+  for (UINT32 I = 0U; I < ItemCount; I++) {
+    if (Items[I].Action == SharkyActionRecovery && RecoveryIdx == 0xFFFFFFFFU) {
+      RecoveryIdx = I;
+    } else if (Items[I].Action == SharkyActionFastboot && FastbootIdx == 0xFFFFFFFFU) {
+      FastbootIdx = I;
+    } else if (OsCount < SHARKY_MENU_MAX_ITEMS) {
+      OsIndices[OsCount] = I;
+      OsLabels[OsCount]  = Items[I].Label;
+      OsCount++;
+    }
+  }
+  if (OsCount == 0U) {
+    for (UINT32 I = 0U; I < ItemCount && OsCount < SHARKY_MENU_MAX_ITEMS; I++) {
+      OsIndices[OsCount] = I;
+      OsLabels[OsCount]  = Items[I].Label;
+      OsCount++;
+    }
+  }
+
+  UINT32 SelectedOs = 0U;
+  for (UINT32 I = 0U; I < OsCount; I++) {
+    if (OsIndices[I] == DefaultIndex) {
+      SelectedOs = I;
+      break;
+    }
   }
 
   if (gST != NULL && gST->ConOut != NULL) {
@@ -1360,7 +1452,9 @@ ShengShowDynamicBootMenu (
   ZeroMem (&Fb, sizeof (Fb));
   BOOLEAN UseGop = FALSE;
   BOOLEAN UseBltOnly = FALSE;
-  UINT32 *BltBuf = NULL;
+  UINT32 *BltBuf  = NULL;
+  UINT32 *BgBuf   = NULL;
+  UINT32 *BlurBuf = NULL;
 
   if (Gop != NULL && Gop->Mode != NULL && Gop->Mode->Info != NULL &&
       Gop->Mode->Info->HorizontalResolution > 0 && Gop->Mode->Info->VerticalResolution > 0) {
@@ -1395,7 +1489,8 @@ ShengShowDynamicBootMenu (
     }
 
     if (DirectOk) {
-      Fb.Pixels = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
+      BltBuf    = AllocatePool ((UINTN)Height * (UINTN)Stride * sizeof (UINT32));
+      Fb.Pixels = (BltBuf != NULL) ? BltBuf : (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
       Fb.Width  = Width;
       Fb.Height = Height;
       Fb.Stride = Stride;
@@ -1415,79 +1510,221 @@ ShengShowDynamicBootMenu (
     }
   }
 
-  UINT32  Selected = DefaultIndex;
+  SHARKY_MENU_LAYOUT Layout;
+  SHARKY_GLASS_CTX   Glass;
+  ZeroMem (&Layout, sizeof (Layout));
+  ZeroMem (&Glass, sizeof (Glass));
+
+  UINT32  RamGb = ShengDetectRamGb ();
   BOOLEAN Countdown = (TimeoutSec > 0U);
   UINT32  ElapsedSlices = 0U;
-  UINT32  TotalSlices = TimeoutSec * 20U; /* 50ms per slice */
-  SHARKY_MENU_LAYOUT Layout;
-  ZeroMem (&Layout, sizeof (Layout));
+  UINT32  TotalSlices = TimeoutSec * 125U; /* ~8ms per poll slice */
+
+  /* UI Focus & Animation State:
+   *   FocusMode: 0 = OS card (SelectedOs), 1 = Gear button, 2 = Fan Fastboot, 3 = Fan Recovery */
+  UINT32  FocusMode = 0U;
+  BOOLEAN FanOpen   = FALSE;
+  UINT32  FanProg   = 0U; /* 0..256 */
+  INT32   CurHlY256 = 0;
 
   if (UseGop) {
-    SharkyMenuRenderDynamic (&Fb, ItemCount, LabelPtrs, Selected, Countdown ? 1000U : 0U, &Layout);
-    ShengPresentMenu (Gop, &Fb, UseBltOnly, NULL);
+    SharkyComputeLayoutEx (Fb.Width, Fb.Height, OsCount, OsLabels, RamGb, &Layout);
+    CurHlY256 = Layout.CardRect[SelectedOs].Y << 8;
+
+    UINTN BgBytes = (UINTN)Fb.Width * (UINTN)Fb.Height * sizeof (UINT32);
+    BgBuf   = AllocatePool (BgBytes);
+    BlurBuf = AllocatePool (BgBytes);
+    UINT8 *JpgTmp = AllocatePool ((UINTN)SHARKY_WALLPAPER_WIDTH * (UINTN)SHARKY_WALLPAPER_HEIGHT * 3U);
+    if (BgBuf != NULL) {
+      SharkyGlassPrepare (&Glass, &Fb, &Layout, BgBuf, BlurBuf, JpgTmp);
+    }
+    if (JpgTmp != NULL) {
+      FreePool (JpgTmp);
+    }
+
+    /* Smooth 5-frame fade-in over wallpaper (~80ms) */
+    for (UINT32 Step = 1U; Step <= 5U; Step++) {
+      UINT32 Alpha = (Step == 5U) ? 255U : ((Step * 255U) / 5U);
+      SharkyGlassRenderFull (&Fb, &Glass, &Layout, (INT32)SelectedOs, CurHlY256, 0U, 0U, 0U, Alpha);
+      ShengPresentMenu (Gop, &Fb, UseBltOnly, NULL);
+      if (Step < 5U) { gBS->Stall (12000); }
+    }
   } else if (gST != NULL && gST->ConOut != NULL) {
     gST->ConOut->ClearScreen (gST->ConOut);
-    Print (L"\r\n  Sharky Boot Menu\r\n\r\n");
-    for (UINT32 I = 0U; I < ItemCount; I++) {
-      Print (L"  %s %a\r\n", (I == Selected) ? L">" : L" ", Items[I].Label);
+    Print (L"\r\n  System OS 77\r\n\r\n");
+    for (UINT32 I = 0U; I < OsCount; I++) {
+      Print (L"  %s %a\r\n", (I == SelectedOs) ? L">" : L" ", OsLabels[I]);
     }
   }
 
+  /* Bring up NT36532E bare-metal touch AFTER screen is visible (silent fallback if unavailable) */
+  SHENG_TOUCH_CTX Touch;
+  ZeroMem (&Touch, sizeof (Touch));
+  if (UseGop) {
+    (VOID)ShengTouchStart (&Touch, Fb.Width, Fb.Height);
+  }
+
+  UINT32 ChosenReturnIdx = OsIndices[SelectedOs];
+
   for (;;) {
+    BOOLEAN NeedAnimateCard = FALSE;
+    BOOLEAN NeedAnimateFan  = FALSE;
+    INT32   FromHlY256      = CurHlY256;
+    UINT32  FromFanProg     = FanProg;
+    BOOLEAN TargetFanOpen   = FanOpen;
+
+    /* 1. Poll bare-metal NT36532E touch tap */
+    INT32 TapX = 0, TapY = 0;
+    if (UseGop && Touch.Ready && ShengTouchPollTap (&Touch, &TapX, &TapY)) {
+      Countdown = FALSE;
+      INT32 Hit = SharkyMenuHitTest (&Layout, TapX, TapY, FanOpen ? 1U : 0U);
+      if (Hit >= 0 && (UINT32)Hit < OsCount) {
+        if (FanOpen) {
+          TargetFanOpen  = FALSE;
+          NeedAnimateFan = TRUE;
+        }
+        if (FocusMode == 0U && SelectedOs == (UINT32)Hit) {
+          /* Second tap on active OS row -> boot immediately */
+          ChosenReturnIdx = OsIndices[SelectedOs];
+          goto chosen;
+        }
+        SelectedOs      = (UINT32)Hit;
+        FocusMode       = 0U;
+        NeedAnimateCard = TRUE;
+      } else if (Hit == SHARKY_HIT_GEAR) {
+        TargetFanOpen  = !FanOpen;
+        FocusMode      = TargetFanOpen ? 2U : 0U;
+        NeedAnimateFan = TRUE;
+        NeedAnimateCard = TRUE;
+      } else if (Hit == SHARKY_HIT_FASTBOOT && FastbootIdx != 0xFFFFFFFFU) {
+        ChosenReturnIdx = FastbootIdx;
+        goto chosen;
+      } else if (Hit == SHARKY_HIT_RECOVERY && RecoveryIdx != 0xFFFFFFFFU) {
+        ChosenReturnIdx = RecoveryIdx;
+        goto chosen;
+      } else if (Hit == SHARKY_HIT_NONE && FanOpen) {
+        TargetFanOpen   = FALSE;
+        FocusMode       = 0U;
+        NeedAnimateFan  = TRUE;
+        NeedAnimateCard = TRUE;
+      }
+    }
+
+    /* 2. Poll hardware volume/power keys & external keyboard */
     EFI_INPUT_KEY Key;
     if (ShengPollKey (&Key)) {
-      BOOLEAN NeedRedraw = FALSE;
-      if (Countdown) {
-        Countdown  = FALSE;
-        NeedRedraw = TRUE;
-      }
+      Countdown = FALSE;
       if (Key.ScanCode == SCAN_UP || Key.ScanCode == SCAN_LEFT) {
-        Selected   = (Selected == 0U) ? (ItemCount - 1U) : (Selected - 1U);
-        NeedRedraw = TRUE;
+        if (FanOpen) {
+          FocusMode = (FocusMode == 2U) ? 3U : ((FocusMode == 3U) ? 1U : 2U);
+          NeedAnimateFan = TRUE;
+        } else if (FocusMode == 1U) {
+          FocusMode = 0U;
+          SelectedOs = OsCount - 1U;
+          NeedAnimateCard = TRUE;
+          NeedAnimateFan  = TRUE;
+        } else if (SelectedOs > 0U) {
+          SelectedOs--;
+          NeedAnimateCard = TRUE;
+        } else {
+          FocusMode = 1U;
+          NeedAnimateCard = TRUE;
+          NeedAnimateFan  = TRUE;
+        }
       } else if (Key.ScanCode == SCAN_DOWN || Key.ScanCode == SCAN_RIGHT) {
-        Selected   = (Selected + 1U) % ItemCount;
-        NeedRedraw = TRUE;
+        if (FanOpen) {
+          FocusMode = (FocusMode == 2U) ? 3U : ((FocusMode == 3U) ? 1U : 2U);
+          NeedAnimateFan = TRUE;
+        } else if (FocusMode == 1U) {
+          FocusMode = 0U;
+          SelectedOs = 0U;
+          NeedAnimateCard = TRUE;
+          NeedAnimateFan  = TRUE;
+        } else if (SelectedOs + 1U < OsCount) {
+          SelectedOs++;
+          NeedAnimateCard = TRUE;
+        } else {
+          FocusMode = 1U;
+          NeedAnimateCard = TRUE;
+          NeedAnimateFan  = TRUE;
+        }
+      } else if (Key.ScanCode == SCAN_ESC && FanOpen) {
+        TargetFanOpen   = FALSE;
+        FocusMode       = 0U;
+        NeedAnimateFan  = TRUE;
+        NeedAnimateCard = TRUE;
       } else if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN || Key.UnicodeChar == L'\n') {
-        goto chosen;
-      }
-
-      if (NeedRedraw) {
-        if (UseGop) {
-          SharkyMenuRenderCards (&Fb, &Layout, Selected, 0U);
-          ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.CardsBounds);
-        } else if (gST != NULL && gST->ConOut != NULL) {
-          gST->ConOut->ClearScreen (gST->ConOut);
-          Print (L"\r\n  Sharky Boot Menu\r\n\r\n");
-          for (UINT32 I = 0U; I < ItemCount; I++) {
-            Print (L"  %s %a\r\n", (I == Selected) ? L">" : L" ", Items[I].Label);
-          }
+        if (FocusMode == 0U) {
+          ChosenReturnIdx = OsIndices[SelectedOs];
+          goto chosen;
+        } else if (FocusMode == 1U) {
+          TargetFanOpen   = !FanOpen;
+          FocusMode       = TargetFanOpen ? 2U : 0U;
+          NeedAnimateFan  = TRUE;
+          NeedAnimateCard = TRUE;
+        } else if (FocusMode == 2U && FastbootIdx != 0xFFFFFFFFU) {
+          ChosenReturnIdx = FastbootIdx;
+          goto chosen;
+        } else if (FocusMode == 3U && RecoveryIdx != 0xFFFFFFFFU) {
+          ChosenReturnIdx = RecoveryIdx;
+          goto chosen;
         }
       }
     }
 
-    gBS->Stall (50000);
+    /* 3. Smooth dirty-rect animations (highlight slide + radial fan expand/collapse) */
+    if (UseGop && (NeedAnimateCard || NeedAnimateFan)) {
+      INT32  TargetHlY256 = Layout.CardRect[SelectedOs].Y << 8;
+      UINT32 TargetFanP   = TargetFanOpen ? 256U : 0U;
+      UINT32 Frames       = ((FromHlY256 != TargetHlY256) || (FromFanProg != TargetFanP)) ? 8U : 1U;
+
+      for (UINT32 f = 1U; f <= Frames; f++) {
+        UINT32 T256 = (Frames == 1U) ? 256U : ShengEaseOut256 ((f * 256U) / Frames);
+        if (NeedAnimateCard) {
+          CurHlY256 = FromHlY256 + (INT32)(((INT64)(TargetHlY256 - FromHlY256) * (INT64)T256) >> 8);
+          SharkyGlassRenderCardArea (&Fb, &Glass, &Layout, (FocusMode == 0U) ? (INT32)SelectedOs : -1, CurHlY256, 255U);
+          ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.CardsBounds);
+        }
+        if (NeedAnimateFan) {
+          FanProg = (UINT32)((INT32)FromFanProg + (INT32)(((INT64)((INT32)TargetFanP - (INT32)FromFanProg) * (INT64)T256) >> 8));
+          UINT32 FanSel = (FocusMode == 2U) ? 1U : ((FocusMode == 3U) ? 2U : 0U);
+          SharkyGlassRenderFanArea (&Fb, &Glass, &Layout, FanProg, (FocusMode == 1U) ? 1U : 0U, FanSel, 255U);
+          ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.FanDirtyBounds);
+        }
+        if (f < Frames) {
+          gBS->Stall (12000); /* ~12ms per frame */
+        }
+      }
+      CurHlY256 = TargetHlY256;
+      FanOpen   = TargetFanOpen;
+      FanProg   = TargetFanP;
+    } else if (!UseGop && NeedAnimateCard && gST != NULL && gST->ConOut != NULL) {
+      gST->ConOut->ClearScreen (gST->ConOut);
+      Print (L"\r\n  System OS 77\r\n\r\n");
+      for (UINT32 I = 0U; I < OsCount; I++) {
+        Print (L"  %s %a\r\n", (I == SelectedOs) ? L">" : L" ", OsLabels[I]);
+      }
+    }
+
+    gBS->Stall (8000); /* 8ms (~120 Hz touch poll cadence) */
 
     if (Countdown) {
       ElapsedSlices++;
       if (ElapsedSlices >= TotalSlices) {
+        ChosenReturnIdx = OsIndices[SelectedOs];
         goto chosen;
-      }
-      if (UseGop && ((ElapsedSlices & 1U) == 0U)) {
-        UINT32 ProgPermille = ((TotalSlices - ElapsedSlices) * 1000U) / TotalSlices;
-        SharkyMenuRenderCards (&Fb, &Layout, Selected, ProgPermille);
-        ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.CardsBounds);
       }
     }
   }
 
 chosen:
-  if (BltBuf != NULL) {
-    FreePool (BltBuf);
-    BltBuf = NULL;
-  }
+  ShengTouchStop (&Touch);
+  if (BlurBuf != NULL) { FreePool (BlurBuf); BlurBuf = NULL; }
+  if (BgBuf   != NULL) { FreePool (BgBuf);   BgBuf   = NULL; }
+  if (BltBuf  != NULL) { FreePool (BltBuf);  BltBuf  = NULL; }
 
   ShengClearScreenToBlack (Gop);
-  return Selected;
+  return ChosenReturnIdx;
 }
 
 STATIC UINTN
@@ -1797,7 +2034,7 @@ ShengTryBootFromAllFs (VOID)
     SHARKY_MENU_ITEM *It = &Items[ItemCount++];
     ZeroMem (It, sizeof (*It));
     It->Action = SharkyActionMacOs;
-    SharkyCopyLabel (It->Label, sizeof (It->Label), "MAC OS");
+    SharkyCopyLabel (It->Label, sizeof (It->Label), "macOS 27.3");
   }
 
   /* Always provide Recovery entry after all OS entries (misc BCB "boot-recovery" + PMK8550 SDAM0=1) */
