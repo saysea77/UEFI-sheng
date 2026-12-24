@@ -18,8 +18,21 @@
 
 #include "SharkyBootMenuFont.h"
 #include "SharkyBootMenuIcons.h"
+#if defined(__has_include)
+#if __has_include("SharkyJpegDec.h")
+#include "SharkyJpegDec.h"
+#else
+#include "../../../../../../winuefi/Include/SharkyJpegDec.h"
+#endif
+#if __has_include("SharkyBootWallpaper.h")
+#include "SharkyBootWallpaper.h"
+#else
+#include "../../../../../../winuefi/Include/SharkyBootWallpaper.h"
+#endif
+#else
 #include "SharkyJpegDec.h"
 #include "SharkyBootWallpaper.h"
+#endif
 
 #define SHARKY_MENU_ITEM_COUNT  2u
 #define SHARKY_MENU_MAX_ITEMS   6u

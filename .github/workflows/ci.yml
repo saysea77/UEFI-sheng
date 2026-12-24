@@ -514,15 +514,9 @@ jobs:
           shutil.copy2("winuefi/Include/BootResetCore.h", pbm_dir / "BootResetCore.h")
           shutil.copy2("winuefi/Include/SharkyBootMenuFont.h", pbm_dir / "SharkyBootMenuFont.h")
           shutil.copy2("winuefi/Include/SharkyBootMenuIcons.h", pbm_dir / "SharkyBootMenuIcons.h")
-          shutil.copy2("winuefi/Include/SharkyJpegDec.h", pbm_dir / "SharkyJpegDec.h")
-          shutil.copy2("winuefi/Include/SharkyBootWallpaper.h", pbm_dir / "SharkyBootWallpaper.h")
           shutil.copy2("winuefi/Include/SharkyBootMenu.h", pbm_dir / "SharkyBootMenu.h")
           shutil.copy2("winuefi/Include/SharkyBootConfig.h", pbm_dir / "SharkyBootConfig.h")
           shutil.copy2("winuefi/Include/SharkySlotCore.h", pbm_dir / "SharkySlotCore.h")
-          shutil.copy2("winuefi/Include/ShengTouchShim.h", pbm_dir / "ShengTouchShim.h")
-          shutil.copy2("winuefi/Include/ShengTouchFw.h", pbm_dir / "ShengTouchFw.h")
-          shutil.copy2("winuefi/Include/ShengTouchUefi.h", pbm_dir / "ShengTouchUefi.h")
-          shutil.copytree("winuefi/Include/Touch", pbm_dir / "Touch", dirs_exist_ok=True)
           ctxt = pbm_c.read_text().replace("\r\n", "\n")
           helper = "/* SHENG_AB_START */\n" + Path("winuefi/Include/ShengAutoBoot.c").read_text() + "\n/* SHENG_AB_END */"
           if "/* SHENG_AB_START */" in ctxt:

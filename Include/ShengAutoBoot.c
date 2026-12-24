@@ -19,7 +19,15 @@
 #include "SharkyBootMenu.h"
 #include "SharkyBootConfig.h"
 #include "SharkySlotCore.h"
+#if defined(__has_include)
+#if __has_include("ShengTouchUefi.h")
 #include "ShengTouchUefi.h"
+#else
+#include "../../../../../../winuefi/Include/ShengTouchUefi.h"
+#endif
+#else
+#include "ShengTouchUefi.h"
+#endif
 
 /* 4-arg ARM SMCCC 1.1 SMC helper for Qualcomm SCM (SDI disable + TCSR dload clear) */
 STATIC UINT64 __attribute__((noinline))
