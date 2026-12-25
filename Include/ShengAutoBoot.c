@@ -88,10 +88,11 @@ ShengClearDloadAndSdi (VOID)
 }
 
 /* Write standard Android Bootloader Control Block (BCB) to LUN 0 misc (LBA 1024).
+ * Command goes into offset 0..31; optional StatusTag goes into offset 32..63.
  * Works safely on HyperOS 1, 2, and 3 without touching PMIC SDAM (which triggers
  * 9008 EDL on HyperOS 3 if written with 0x04). */
 STATIC EFI_STATUS
-ShengWriteMiscBcb (IN CONST CHAR8 *Command)
+ShengWriteMiscBcbEx (IN CONST CHAR8 *Command, IN CONST CHAR8 *StatusTag)
 {
   EFI_STATUS  Status;
   UINTN       HandleCount = 0;
@@ -115,9 +116,16 @@ ShengWriteMiscBcb (IN CONST CHAR8 *Command)
         BlkIo->Media->LastBlock > 10000000ULL) {
       UINT8 *Buf = AllocateZeroPool (4096);
       if (Buf != NULL) {
-        UINTN CmdLen = AsciiStrLen (Command);
-        if (CmdLen > 31) CmdLen = 31;
-        CopyMem (Buf, Command, CmdLen);
+        if (Command != NULL) {
+          UINTN CmdLen = AsciiStrLen (Command);
+          if (CmdLen > 31) CmdLen = 31;
+          CopyMem (Buf, Command, CmdLen);
+        }
+        if (StatusTag != NULL) {
+          UINTN StLen = AsciiStrLen (StatusTag);
+          if (StLen > 31) StLen = 31;
+          CopyMem (Buf + 32, StatusTag, StLen);
+        }
         WriteStatus = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1024ULL, 4096, Buf);
         if (!EFI_ERROR (WriteStatus)) {
           BlkIo->FlushBlocks (BlkIo);
@@ -129,6 +137,60 @@ ShengWriteMiscBcb (IN CONST CHAR8 *Command)
   }
   FreePool (Handles);
   return WriteStatus;
+}
+
+STATIC EFI_STATUS
+ShengWriteMiscBcb (IN CONST CHAR8 *Command)
+{
+  return ShengWriteMiscBcbEx (Command, "");
+}
+
+/* Read standard Android BCB command[32] and status[32] from LUN 0 misc (LBA 1024). */
+STATIC BOOLEAN
+ShengReadMiscBcb (OUT CHAR8 *CmdOut, IN UINTN CmdCap, OUT CHAR8 *StatusOut, IN UINTN StatusCap)
+{
+  if (CmdOut != NULL && CmdCap > 0) CmdOut[0] = '\0';
+  if (StatusOut != NULL && StatusCap > 0) StatusOut[0] = '\0';
+
+  UINTN       HandleCount = 0;
+  EFI_HANDLE  *Handles = NULL;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles)) ||
+      Handles == NULL) {
+    return FALSE;
+  }
+
+  BOOLEAN Ok = FALSE;
+  for (UINTN I = 0; I < HandleCount; I++) {
+    EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+        BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent) {
+      continue;
+    }
+    if (!BlkIo->Media->LogicalPartition &&
+        BlkIo->Media->BlockSize == 4096 &&
+        BlkIo->Media->LastBlock > 10000000ULL) {
+      UINT8 *Buf = AllocateZeroPool (4096);
+      if (Buf != NULL) {
+        if (!EFI_ERROR (BlkIo->ReadBlocks (BlkIo, BlkIo->Media->MediaId, 1024ULL, 4096, Buf))) {
+          if (CmdOut != NULL && CmdCap > 1) {
+            UINTN N = (CmdCap - 1 < 31) ? (CmdCap - 1) : 31;
+            CopyMem (CmdOut, Buf, N);
+            CmdOut[N] = '\0';
+          }
+          if (StatusOut != NULL && StatusCap > 1) {
+            UINTN N = (StatusCap - 1 < 31) ? (StatusCap - 1) : 31;
+            CopyMem (StatusOut, Buf + 32, N);
+            StatusOut[N] = '\0';
+          }
+          Ok = TRUE;
+        }
+        FreePool (Buf);
+      }
+      break;
+    }
+  }
+  FreePool (Handles);
+  return Ok;
 }
 
 STATIC VOID
@@ -155,7 +217,13 @@ ShengSetPmicRebootReason (IN UINT8 Reason)
 STATIC VOID
 ShengBcbReboot (IN CONST CHAR8 *Command)
 {
-  (VOID)ShengWriteMiscBcb (Command);
+  if (SharkyStrCaseEq (Command, "boot-recovery")) {
+    /* Mark status="SHKY_REC_DONE" so even if a Recovery does not clear misc BCB,
+     * the next normal reboot sees SHKY_REC_DONE, clears misc, and never bootloops. */
+    (VOID)ShengWriteMiscBcbEx ("boot-recovery", "SHKY_REC_DONE");
+  } else {
+    (VOID)ShengWriteMiscBcb (Command);
+  }
   if (SharkyStrCaseEq (Command, "bootonce-bootloader")) {
     /* Hardware-verified on HyperOS 3 OS3.0.303.0: abl_a ignores misc "bootonce-bootloader"
      * and enters Fastboot cleanly in 4s via PMK8550 SDAM0 0x71:0x48 mode-bootloader (2)
@@ -1827,6 +1895,26 @@ ShengTryBootFromAllFs (VOID)
 
   ShengRepairAllUfsGptHeaders ();
   ShengAutoMigrateLegacyToDualbootSlot ();
+
+  /* Zero-touch Recovery passthrough: if PC tool / Android wrote misc BCB "boot-recovery",
+   * skip the System OS 77 boot menu completely and chain straight into Recovery via one-shot SHKY.
+   * Loop-proof: first pass writes status="SHKY_REC_DONE"; if Recovery leaves misc dirty on exit,
+   * next boot sees SHKY_REC_DONE, clears misc to "", and displays the boot menu normally. */
+  {
+    CHAR8 MiscCmd[32];
+    CHAR8 MiscSt[32];
+    if (ShengReadMiscBcb (MiscCmd, sizeof (MiscCmd), MiscSt, sizeof (MiscSt)) &&
+        SharkyStrCaseEq (MiscCmd, "boot-recovery")) {
+      if (SharkyStrCaseEq (MiscSt, "SHKY_REC_DONE")) {
+        DEBUG ((DEBUG_ERROR, "[REC] Consumed previous boot-recovery BCB -> clearing misc and showing menu\n"));
+        (VOID)ShengWriteMiscBcb ("");
+      } else {
+        DEBUG ((DEBUG_ERROR, "[REC] Detected pending boot-recovery BCB -> auto-passthrough to Recovery (skipping menu)\n"));
+        ShengBcbReboot ("boot-recovery");
+        for (;;) { gBS->Stall (1000000); }
+      }
+    }
+  }
 
   /* Dynamic OS discovery across all mounted FAT32 volumes + NVRAM + UFS boot slots */
   SHARKY_BOOT_CFG Cfg;
