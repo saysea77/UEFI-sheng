@@ -464,6 +464,19 @@ TestSingleSlotDualbootAndMultiOs (void)
   memcpy (Page1 + 0x40u, "EDK2-MSM", 8u);
   memcpy (Page1 + 0x60u, "SHKYDB01", 8u);
   assert (SharkyClassifyBootImage (Page0, Page1) == SharkyBootImgDualboot);
+  /* Legacy SHKYDB01 without "MC01" marker MUST NOT be misdetected as embedded macOS */
+  SharkyWriteLe32 (Page1 + 0x68u, 0xD2A18804u);
+  SharkyWriteLe32 (Page1 + 0x6Cu, 0xB9400085u);
+  assert (SharkyKernelPageHasEmbeddedMacOs (Page1) == 0u);
+  /* New SHKYDB01 + "MC01" with zero offset -> not embedded */
+  memcpy (Page1 + 0x68u, "MC01", 4u);
+  SharkyWriteLe32 (Page1 + 0x6Cu, 0u);
+  SharkyWriteLe32 (Page1 + 0x70u, 0u);
+  assert (SharkyKernelPageHasEmbeddedMacOs (Page1) == 0u);
+  /* New SHKYDB01 + "MC01" with valid offset & size -> embedded single-slot macOS */
+  SharkyWriteLe32 (Page1 + 0x6Cu, 0x03070000u);
+  SharkyWriteLe32 (Page1 + 0x70u, 0x04600150u);
+  assert (SharkyKernelPageHasEmbeddedMacOs (Page1) == 1u);
 
   /* Qualcomm UNCOMPRESSED_IMG wrapper variant (+0x14 shift) */
   uint8_t Page1Unc[SHARKY_GPT_SECTOR_SIZE];
@@ -471,7 +484,12 @@ TestSingleSlotDualbootAndMultiOs (void)
   memcpy (Page1Unc, "UNCOMPRESSED_IMG", 16u);
   memcpy (Page1Unc + 0x14u + 0x38u, "ARM\x64", 4u);
   memcpy (Page1Unc + 0x14u + 0x40u, "EDK2-MSM", 8u);
+  memcpy (Page1Unc + 0x14u + 0x60u, "SHKYDB01", 8u);
+  memcpy (Page1Unc + 0x14u + 0x68u, "MC01", 4u);
+  SharkyWriteLe32 (Page1Unc + 0x14u + 0x6Cu, 0x03070000u);
+  SharkyWriteLe32 (Page1Unc + 0x14u + 0x70u, 0x04600150u);
   assert (SharkyClassifyBootImage (Page0, Page1Unc) == SharkyBootImgDualboot);
+  assert (SharkyKernelPageHasEmbeddedMacOs (Page1Unc) == 1u);
 
   /* Standalone UEFI-only image (<8 MiB, no EDK2-MSM) */
   SharkyWriteLe32 (Page0 + 8u, 787440u);
@@ -502,6 +520,7 @@ TestSingleSlotDualbootAndMultiOs (void)
   assert (SHARKY_DUALBOOT_SDAM_PPID == BR_SDAM2_PPID);
   assert (SHARKY_DUALBOOT_SDAM_CELL == BR_DUALBOOT_CELL);
   assert (SHARKY_DUALBOOT_SDAM_MAGIC == BR_DUALBOOT_MAGIC);
+  assert (SHARKY_DUALBOOT_MAC_MAGIC == BR_MACOS_MAGIC);
   {
     uint32_t Core[0x3000 / 4];
     uint32_t Cnfg[0x4000 / 4];

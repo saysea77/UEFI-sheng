@@ -80,6 +80,17 @@ _KernelSize:
     /* +0x60: Extended Sharky Dualboot metadata magic */
     .ascii  "SHKYDB01"
 
+    /* +0x68: Single-slot embedded macOS UniXNU metadata magic ("MC01") */
+    .ascii  "MC01"
+
+_MacOffset:
+    /* +0x6C: Optional 4 KiB-aligned offset from _Head to UniXNU payload (0 = none) */
+    .long   0
+
+_MacSize:
+    /* +0x70: Optional byte length of embedded UniXNU payload (0 = none) */
+    .long   0
+
 /* ---- Execution Entry (NEVER clobber x0, x1, x2, x3!) ---- */
 _Start:
     /* 1. Verify SPMI Arbiter v7 at 0x0C400000 and locate EE0-owned APID for PPID 0x085 (PMK8550 SDAM2) */
@@ -130,9 +141,15 @@ _RdDone:
     tst     w9, #0xE                    /* failed / denied / dropped? */
     b.ne    _CopyUEFI
     ldr     w9, [x5, #0x18]             /* RDATA0 */
-    ldr     w10, _Magic32               /* 0x594B4853 ("SHKY") */
+    mov     w12, #0                     /* w12 == 0 -> HyperOS; non-zero -> _MacOffset */
+    ldr     w10, _Magic32               /* 0x594B4853 ("SHKY") -> HyperOS */
+    cmp     w9, w10
+    b.eq    _ClearFlags
+    ldr     w10, _MacMagic32            /* 0x4D4B4853 ("SHKM") -> embedded macOS */
     cmp     w9, w10
     b.ne    _CopyUEFI
+    ldr     w12, _MacOffset             /* 32-bit zero-extended offset to UniXNU BootShim */
+    cbz     w12, _CopyUEFI              /* guard: no embedded macOS -> boot menu */
 
 _ClearFlags:
     /* 3. Consume one-shot flag: write 0x00000000 to SDAM2 0x70..0x73 via EE0 write channel */
@@ -145,45 +162,30 @@ _ClearFlags:
     movz    w7, #1, lsl #16
 _WaitWr:
     ldr     w9, [x5, #8]
-    tbnz    w9, #0, _BootHyperOs
+    tbnz    w9, #0, _Dispatch
     subs    w7, w7, #1
     b.ne    _WaitWr
-_BootHyperOs:
+_Dispatch:
     dsb     sy
     isb
+    cbz     w12, _BootHyperOs
+    /* Jump to embedded UniXNU BootShim at _Head + _MacOffset with pristine x0..x3! */
+    adr     x4, _Head
+    add     x4, x4, x12
+    br      x4
+_BootHyperOs:
     /* Enter stock HyperOS kernel in the SAME slot with pristine x0..x3! */
     b       _KernelStart
 
 _CopyUEFI:
-    /* Source = _Head + _KernelSize; Dest = _StackBase (FD_BASE); Len = _StackSize (FD_SIZE) */
+    /* Source = _Head + _KernelSize; Dest = _StackBase (FD_BASE); Len = _StackSize (FD_SIZE, 4K-aligned) */
     adr     x4, _Head
     ldr     x5, _KernelSize
     add     x4, x4, x5
     ldr     x5, _StackBase
     ldr     x6, _StackSize
-    /* Align copy length up to 16 bytes so ldp/stp loop always terminates cleanly */
-    add     x6, x6, #15
-    bic     x6, x6, #15
-
-    /* Skip copy if already in place or zero-sized */
-    cbz     x6, _Entry
     cmp     x4, x5
     b.eq    _Entry
-
-    /* Overlap-safe direction selection: if (src < dst && src + len > dst) copy backward */
-    b.hs    _CopyFwd
-    add     x7, x4, x6
-    cmp     x7, x5
-    b.ls    _CopyFwd
-
-    add     x4, x4, x6
-    add     x5, x5, x6
-_CopyBwd:
-    ldp     x7, x8, [x4, #-16]!
-    stp     x7, x8, [x5, #-16]!
-    subs    x6, x6, #16
-    b.ne    _CopyBwd
-    b       _Entry
 
 _CopyFwd:
     ldp     x7, x8, [x4], #16
@@ -217,7 +219,9 @@ _CleanLoop:
 
 .align 2
 _Magic32:
-    .long   0x594B4853                  /* "SHKY" little-endian */
+    .long   0x594B4853                  /* "SHKY" little-endian (HyperOS) */
+_MacMagic32:
+    .long   0x4D4B4853                  /* "SHKM" little-endian (macOS UniXNU) */
 
 .align 4
 _DualbootEnd:

@@ -93,9 +93,13 @@ SharkySwapTypeGuid16 (sharky_u8 *EntryA, sharky_u8 *EntryB)
  *     and jumps directly to stock HyperOS _KernelStart with pristine x0..x3! */
 #define SHARKY_DUALBOOT_SDAM_PPID    0x085u
 #define SHARKY_DUALBOOT_SDAM_CELL    0x70u
-#define SHARKY_DUALBOOT_SDAM_MAGIC   0x594B4853u /* "SHKY" LE */
+#define SHARKY_DUALBOOT_SDAM_MAGIC   0x594B4853u /* "SHKY" LE (HyperOS) */
+#define SHARKY_DUALBOOT_MAC_MAGIC    0x4D4B4853u /* "SHKM" LE (macOS UniXNU) */
 #define SHARKY_DUALBOOT_SIG_OFF      0x40u       /* "EDK2-MSM" inside patched kernel header */
 #define SHARKY_DUALBOOT_EXT_OFF      0x60u       /* "SHKYDB01" extended metadata marker */
+#define SHARKY_DUALBOOT_MC_SIG_OFF   0x68u       /* "MC01" single-slot embedded macOS marker */
+#define SHARKY_DUALBOOT_MAC_OFF_OFF  0x6Cu       /* u32 _MacOffset inside patched kernel header */
+#define SHARKY_DUALBOOT_MAC_SZ_OFF   0x70u       /* u32 _MacSize inside patched kernel header */
 
 typedef enum {
   SharkySlotNone = -1,
@@ -430,6 +434,46 @@ SharkyKernelPageIsDualboot (const sharky_u8 *KernelPage1)
     }
   }
   return 1u;
+}
+
+/* Return 1 if KernelPage1 is a Single-Slot Dualboot image carrying an embedded
+ * UniXNU macOS payload ("MC01" at +0x68 with valid non-zero _MacOffset/_MacSize). */
+static inline sharky_u32
+SharkyKernelPageHasEmbeddedMacOs (const sharky_u8 *KernelPage1)
+{
+  static const sharky_u8 UncSig[16] = {
+    'U', 'N', 'C', 'O', 'M', 'P', 'R', 'E', 'S', 'S', 'E', 'D', '_', 'I', 'M', 'G'
+  };
+  static const sharky_u8 ExtSig[8] = { 'S', 'H', 'K', 'Y', 'D', 'B', '0', '1' };
+  static const sharky_u8 McSig[4]  = { 'M', 'C', '0', '1' };
+  if (!SharkyKernelPageIsDualboot (KernelPage1)) {
+    return 0u;
+  }
+  sharky_u32 Base = 0u;
+  sharky_u32 IsUnc = 1u;
+  for (sharky_u32 i = 0u; i < 16u; i++) {
+    if (KernelPage1[i] != UncSig[i]) {
+      IsUnc = 0u;
+      break;
+    }
+  }
+  if (IsUnc) {
+    Base = 0x14u;
+  }
+  for (sharky_u32 i = 0u; i < 8u; i++) {
+    if (KernelPage1[Base + SHARKY_DUALBOOT_EXT_OFF + i] != ExtSig[i]) {
+      return 0u;
+    }
+  }
+  for (sharky_u32 i = 0u; i < 4u; i++) {
+    if (KernelPage1[Base + SHARKY_DUALBOOT_MC_SIG_OFF + i] != McSig[i]) {
+      return 0u;
+    }
+  }
+  sharky_u32 MacOff = SharkyReadLe32 (KernelPage1 + Base + SHARKY_DUALBOOT_MAC_OFF_OFF);
+  sharky_u32 MacSz  = SharkyReadLe32 (KernelPage1 + Base + SHARKY_DUALBOOT_MAC_SZ_OFF);
+  return (MacOff >= 0x00100000u && MacOff < 0x0C000000u &&
+          MacSz  >= 0x00100000u && MacSz  < 0x0C000000u) ? 1u : 0u;
 }
 
 /* Classify a boot_a/boot_b partition from its Android Boot Image header (page 0)

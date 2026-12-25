@@ -256,15 +256,15 @@ ShengBcbReboot (IN CONST CHAR8 *Command)
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
 }
 
-/* Single-slot multi-OS cold-reset-proof reboot into stock HyperOS kernel in the SAME active slot:
- *   1. Write 4-byte one-shot magic ("SHKY" = 0x594B4853) to PMK8550 SDAM2 (PPID=0x085,
- *      bytes 0x70..0x73) via SPMI Arbiter v7 and verify readback.
+/* Single-slot multi-OS cold-reset-proof reboot into a target kernel in the SAME active slot:
+ *   1. Write 4-byte one-shot magic ("SHKY" = HyperOS, "SHKM" = embedded UniXNU macOS) to
+ *      PMK8550 SDAM2 (PPID=0x085, bytes 0x70..0x73) via SPMI Arbiter v7 and verify readback.
  *      Hardware-verified 100% survival across cold PSCI_SYSTEM_RESET (zero DRAM loss,
  *      zero PSCI_SYSTEM_RESET2 warm-reset hang!).
  *   2. Clear SDAM0 0x71:0x48 reboot-reason (normal boot) and misc BCB ("").
  *   3. Disable SDI + clear TCSR_BOOT_MISC_DETECT (0x01FD9000) and issue cold PSCI_SYSTEM_RESET. */
 STATIC VOID
-ShengWarmRebootToHyperOs (VOID)
+ShengWarmRebootWithSdam2Magic (IN UINT32 Magic, IN CONST CHAR8 *Tag)
 {
   struct br_arbiter Arbiter = {
     (volatile uint32_t *)(UINTN)0x0C400000ULL,
@@ -277,12 +277,12 @@ ShengWarmRebootToHyperOs (VOID)
     int Rc = br_set_dualboot_magic (
                (volatile uint32_t *)(UINTN)0x0C440000ULL,
                (volatile uint32_t *)(UINTN)0x0C500000ULL,
-               &Arbiter, Found.apid, BR_DUALBOOT_MAGIC, &After
+               &Arbiter, Found.apid, Magic, &After
                );
-    DEBUG ((DEBUG_ERROR, "[HYPEROS] SDAM2 0x85:0x70 apid=%d rc=%d magic=0x%08x\n",
-            Found.apid, Rc, After));
+    DEBUG ((DEBUG_ERROR, "[%a] SDAM2 0x85:0x70 apid=%d rc=%d magic=0x%08x\n",
+            Tag, Found.apid, Rc, After));
   } else {
-    DEBUG ((DEBUG_ERROR, "[HYPEROS] ERR: PMK8550 SDAM2 (PPID=0x085) not found!\n"));
+    DEBUG ((DEBUG_ERROR, "[%a] ERR: PMK8550 SDAM2 (PPID=0x085) not found!\n", Tag));
   }
 
   ShengSetPmicRebootReason (BR_REBOOT_NORMAL);
@@ -290,6 +290,18 @@ ShengWarmRebootToHyperOs (VOID)
   ShengClearDloadAndSdi ();
   ShengWatchdogCall (0x84000009ULL, 0, 0); /* Cold PSCI 0.2 SYSTEM_RESET */
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+}
+
+STATIC VOID
+ShengWarmRebootToHyperOs (VOID)
+{
+  ShengWarmRebootWithSdam2Magic (BR_DUALBOOT_MAGIC, "HYPEROS");
+}
+
+STATIC VOID
+ShengWarmRebootToMacOs (VOID)
+{
+  ShengWarmRebootWithSdam2Magic (BR_MACOS_MAGIC, "MACOS");
 }
 
 /* Pre-boot safety net for Windows 11 26H2 partmgr.sys pelba bug:
@@ -703,15 +715,18 @@ ShengAutoMigrateLegacyToDualbootSlot (VOID)
   FreePool (Handles);
 }
 
-/* Probe UFS LUN 4 boot_a / boot_b to determine HyperOS/Android availability and header os_version. */
+/* Probe UFS LUN 4 boot_a / boot_b to determine HyperOS/Android availability, header os_version,
+ * and whether the active slot embeds single-slot UniXNU macOS ("MC01"). */
 STATIC VOID
 ShengProbeAndroidSlot (
   OUT SHARKY_SWITCH_DECISION *OutDecision,
-  OUT UINT32                 *OutOsVersion
+  OUT UINT32                 *OutOsVersion,
+  OUT BOOLEAN                *OutEmbeddedMacOs
   )
 {
-  if (OutDecision != NULL)  { *OutDecision  = SharkySwitchNoAction; }
-  if (OutOsVersion != NULL) { *OutOsVersion = 0U; }
+  if (OutDecision != NULL)      { *OutDecision      = SharkySwitchNoAction; }
+  if (OutOsVersion != NULL)     { *OutOsVersion     = 0U; }
+  if (OutEmbeddedMacOs != NULL) { *OutEmbeddedMacOs = FALSE; }
 
   UINTN       HandleCount = 0;
   EFI_HANDLE  *Handles = NULL;
@@ -776,6 +791,12 @@ ShengProbeAndroidSlot (
 
       SHARKY_SWITCH_DECISION Dec = SharkyDecideHyperOsSlotSwitch (ActiveSlot, KindA, KindB);
       if (OutDecision != NULL) { *OutDecision = Dec; }
+      if (OutEmbeddedMacOs != NULL) {
+        const UINT8 *ActPage1 = (ActiveSlot == SharkySlotA)
+                                  ? (BootHdrA + SHARKY_GPT_SECTOR_SIZE)
+                                  : (BootHdrB + SHARKY_GPT_SECTOR_SIZE);
+        *OutEmbeddedMacOs = (SharkyKernelPageHasEmbeddedMacOs (ActPage1) != 0U) ? TRUE : FALSE;
+      }
       if (OutOsVersion != NULL) {
         if (Dec == SharkySwitchToSlotA || (ActiveSlot == SharkySlotA && (Dec == SharkySwitchWarmDualboot || Dec == SharkySwitchAlreadyHyperOs))) {
           *OutOsVersion = OsVerA;
@@ -1928,7 +1949,8 @@ ShengTryBootFromAllFs (VOID)
   /* Reserve 3 slots at the end for HyperOS/Android + Recovery + Fastboot */
   SHARKY_SWITCH_DECISION AndroidDec = SharkySwitchNoAction;
   UINT32 AndroidOsVer = 0U;
-  ShengProbeAndroidSlot (&AndroidDec, &AndroidOsVer);
+  BOOLEAN HasEmbeddedMacOs = FALSE;
+  ShengProbeAndroidSlot (&AndroidDec, &AndroidOsVer, &HasEmbeddedMacOs);
   BOOLEAN HasAndroid = (AndroidDec != SharkySwitchNoAction);
   BOOLEAN HasMacOs   = ShengProbeMacOsSlot ();
   UINT32  ReservedSlots = 2U + (HasAndroid ? 1U : 0U) + (HasMacOs ? 1U : 0U);
@@ -2191,6 +2213,11 @@ ShengTryBootFromAllFs (VOID)
     for (;;) { gBS->Stall (1000000); }
   }
   if (Chosen->Action == SharkyActionMacOs) {
+    if (HasEmbeddedMacOs) {
+      if (Handles != NULL) { FreePool (Handles); }
+      ShengWarmRebootToMacOs ();
+      for (;;) { gBS->Stall (1000000); }
+    }
     UINTN       BlkCount = 0;
     EFI_HANDLE *BlkHandles = NULL;
     if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &BlkCount, &BlkHandles))) {
