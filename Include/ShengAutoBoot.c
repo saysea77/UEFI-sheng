@@ -2005,6 +2005,33 @@ ShengDrawWallpaperSplash (VOID)
   gShengPreBgFmt = PixFmt;
 }
 
+/* Disarm ShengBootGuardDxe's early GOP->Blt logo suppressor and restore original GOP->Blt
+ * now that DisplayBootGraphic(BG_SYSTEM_LOGO) has finished and System OS 77 owns the screen. */
+STATIC VOID
+ShengDisarmGopLogoGuard (VOID)
+{
+  typedef struct {
+    UINT32                           Count;
+    BOOLEAN                          Armed;
+    EFI_GRAPHICS_OUTPUT_PROTOCOL    *Gops[4U];
+    EFI_GRAPHICS_OUTPUT_PROTOCOL_BLT OrigBlts[4U];
+  } SHENG_GOP_GUARD_VIEW;
+
+  EFI_GUID GuardGuid = {
+    0x77c0ffee, 0x54e9, 0x4b00, { 0x88, 0x77, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 }
+  };
+  SHENG_GOP_GUARD_VIEW *Guard = NULL;
+  if (!EFI_ERROR (gBS->LocateProtocol (&GuardGuid, NULL, (VOID **)&Guard)) && Guard != NULL) {
+    Guard->Armed = FALSE;
+    UINT32 N = (Guard->Count > 4U) ? 4U : Guard->Count;
+    for (UINT32 i = 0U; i < N; i++) {
+      if (Guard->Gops[i] != NULL && Guard->OrigBlts[i] != NULL) {
+        Guard->Gops[i]->Blt = Guard->OrigBlts[i];
+      }
+    }
+  }
+}
+
 STATIC VOID
 ShengTryBootFromAllFs (VOID)
 {
@@ -2014,6 +2041,7 @@ ShengTryBootFromAllFs (VOID)
   UINTN       HandleCount = 0;
   EFI_HANDLE  *Handles = NULL;
 
+  ShengDisarmGopLogoGuard ();
   ShengDrawWallpaperSplash ();
 
   DEBUG ((DEBUG_ERROR, "[WIN] 1. Connecting UFS controller handle only (SID 0x60 preserved)...\n"));

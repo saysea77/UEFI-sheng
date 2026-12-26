@@ -1,66 +1,89 @@
 #include <Uefi.h>
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Protocol/GraphicsOutput.h>
 #include <Guid/EventGroup.h>
 #include "../../Include/ShengBootGuard.h"
 
-/* Suppress stock Silicium/Mu EDKII_PLATFORM_LOGO_PROTOCOL (53cd299f-2bc1-40c0-8c07-23f64fdb30e0)
- * so the old UEFI logo never flashes before our crisp white Apple splash + System OS 77 menu. */
-STATIC CONST EFI_GUID mPlatformLogoGuid = {
-  0x53cd299f, 0x2bc1, 0x40c0, { 0x8c, 0x07, 0x23, 0xf6, 0x4f, 0xdb, 0x30, 0xe0 }
+/* Suppress Project Mu DisplayBootGraphic(BG_SYSTEM_LOGO) ("UN" / Silicium BootLogo.bmp)
+ * by guarding GOP->Blt until ShengTryBootFromAllFs() takes over and draws the crisp
+ * 3K System OS 77 wallpaper directly. Zero frames of legacy logo, zero black flash. */
+STATIC EFI_GUID mGopProtoGuid = {
+  0x9042a9de, 0x23dc, 0x4a38, { 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a }
 };
 
-typedef EFI_STATUS (EFIAPI *SHENG_LOGO_GET_IMAGE)(
-  IN     VOID   *This,
-  IN OUT UINT32 *Instance,
-  OUT    VOID   *Image,
-  OUT    VOID   *Attribute,
-  OUT    INTN   *OffsetX,
-  OUT    INTN   *OffsetY
-  );
+STATIC EFI_GUID mShengGopGuardGuid = {
+  0x77c0ffee, 0x54e9, 0x4b00, { 0x88, 0x77, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 }
+};
+
+#define SHENG_MAX_GUARDED_GOPS 4U
 
 typedef struct {
-  SHENG_LOGO_GET_IMAGE GetImage;
-} SHENG_PLATFORM_LOGO_PROTOCOL;
+  UINT32                           Count;
+  BOOLEAN                          Armed;
+  EFI_GRAPHICS_OUTPUT_PROTOCOL    *Gops[SHENG_MAX_GUARDED_GOPS];
+  EFI_GRAPHICS_OUTPUT_PROTOCOL_BLT OrigBlts[SHENG_MAX_GUARDED_GOPS];
+} SHENG_GOP_GUARD;
 
-STATIC VOID *mLogoNotifyReg = NULL;
-STATIC EFI_EVENT mLogoNotifyEvt = NULL;
+STATIC SHENG_GOP_GUARD mGopGuard = { 0U, TRUE, { NULL }, { NULL } };
+STATIC VOID           *mGopNotifyReg = NULL;
+STATIC EFI_EVENT       mGopNotifyEvt = NULL;
+STATIC EFI_HANDLE      mGopGuardHandle = NULL;
 
 STATIC EFI_STATUS EFIAPI
-ShengSuppressLogoGetImage (
-  IN     VOID   *This,
-  IN OUT UINT32 *Instance,
-  OUT    VOID   *Image,
-  OUT    VOID   *Attribute,
-  OUT    INTN   *OffsetX,
-  OUT    INTN   *OffsetY
+ShengGuardedGopBlt (
+  IN EFI_GRAPHICS_OUTPUT_PROTOCOL      *This,
+  IN OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL *BltBuffer OPTIONAL,
+  IN EFI_GRAPHICS_OUTPUT_BLT_OPERATION  BltOperation,
+  IN UINTN                              SourceX,
+  IN UINTN                              SourceY,
+  IN UINTN                              DestinationX,
+  IN UINTN                              DestinationY,
+  IN UINTN                              Width,
+  IN UINTN                              Height,
+  IN UINTN                              Delta OPTIONAL
   )
 {
-  (VOID)This;
-  (VOID)Instance;
-  (VOID)Image;
-  (VOID)Attribute;
-  (VOID)OffsetX;
-  (VOID)OffsetY;
-  return EFI_NOT_FOUND;
+  if (mGopGuard.Armed &&
+      (BltOperation == EfiBltBufferToVideo || BltOperation == EfiBltVideoFill)) {
+    return EFI_SUCCESS;
+  }
+  for (UINT32 i = 0U; i < mGopGuard.Count; i++) {
+    if (mGopGuard.Gops[i] == This && mGopGuard.OrigBlts[i] != NULL) {
+      return mGopGuard.OrigBlts[i] (
+               This, BltBuffer, BltOperation,
+               SourceX, SourceY, DestinationX, DestinationY,
+               Width, Height, Delta
+             );
+    }
+  }
+  return EFI_SUCCESS;
 }
 
 STATIC VOID EFIAPI
-ShengOnPlatformLogoInstalled (
+ShengOnGopInstalled (
   IN EFI_EVENT Event,
   IN VOID     *Context
   )
 {
   (VOID)Event;
   (VOID)Context;
-  EFI_GUID Guid = mPlatformLogoGuid;
+  if (!mGopGuard.Armed) {
+    return;
+  }
   UINTN Count = 0;
   EFI_HANDLE *Handles = NULL;
-  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &Guid, NULL, &Count, &Handles)) && Handles != NULL) {
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &mGopProtoGuid, NULL, &Count, &Handles)) && Handles != NULL) {
     for (UINTN i = 0; i < Count; i++) {
-      SHENG_PLATFORM_LOGO_PROTOCOL *Logo = NULL;
-      if (!EFI_ERROR (gBS->HandleProtocol (Handles[i], &Guid, (VOID **)&Logo)) && Logo != NULL) {
-        Logo->GetImage = ShengSuppressLogoGetImage;
+      EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = NULL;
+      if (!EFI_ERROR (gBS->HandleProtocol (Handles[i], &mGopProtoGuid, (VOID **)&Gop)) &&
+          Gop != NULL && Gop->Blt != NULL && Gop->Blt != ShengGuardedGopBlt) {
+        if (mGopGuard.Count < SHENG_MAX_GUARDED_GOPS) {
+          mGopGuard.Gops[mGopGuard.Count]     = Gop;
+          mGopGuard.OrigBlts[mGopGuard.Count] = Gop->Blt;
+          mGopGuard.Count++;
+          Gop->Blt = ShengGuardedGopBlt;
+        }
       }
     }
     gBS->FreePool (Handles);
@@ -100,11 +123,12 @@ STATIC VOID EFIAPI OnExitBootServices (EFI_EVENT Event, VOID *Context) {
 EFI_STATUS EFIAPI ShengBootGuardDxeEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
   (VOID)ImageHandle;
   (VOID)SystemTable;
-  /* Hook any existing or future EDKII_PLATFORM_LOGO_PROTOCOL to suppress the legacy Silicium boot icon. */
-  ShengOnPlatformLogoInstalled (NULL, NULL);
-  if (!EFI_ERROR (gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, ShengOnPlatformLogoInstalled, NULL, &mLogoNotifyEvt))) {
-    EFI_GUID Guid = mPlatformLogoGuid;
-    (VOID)gBS->RegisterProtocolNotify (&Guid, mLogoNotifyEvt, &mLogoNotifyReg);
+  /* Install private GOP guard protocol so ShengAutoBoot.c can restore original GOP->Blt on entry,
+   * and hook GOP->Blt now & on future GOP installs to block DisplayBootGraphic(BG_SYSTEM_LOGO). */
+  (VOID)gBS->InstallProtocolInterface (&mGopGuardHandle, &mShengGopGuardGuid, EFI_NATIVE_INTERFACE, &mGopGuard);
+  ShengOnGopInstalled (NULL, NULL);
+  if (!EFI_ERROR (gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, ShengOnGopInstalled, NULL, &mGopNotifyEvt))) {
+    (VOID)gBS->RegisterProtocolNotify (&mGopProtoGuid, mGopNotifyEvt, &mGopNotifyReg);
   }
 #if defined(SHENG_FASTBOOT_TEST_BUILD)
   /* Arm ONCE at ExitBootServices (never double-call BR_WDT_SET_TIME while already enabled).
