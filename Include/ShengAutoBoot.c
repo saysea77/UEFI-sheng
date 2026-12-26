@@ -1481,14 +1481,16 @@ ShengNowUs (VOID)
   return (Cnt * 1000000ULL) / Freq;
 }
 
-/* Smooth ease-out cubic approximation in 0..256 fixed point: t -> 256 - ((256-t)^3 >> 16). */
+/* Silky ease-out quintic in 0..256 fixed point: 1 - (1 - t)^5 for ultra-smooth deceleration. */
 STATIC UINT32
 ShengEaseOut256 (UINT32 T256)
 {
   if (T256 >= 256U) { return 256U; }
   UINT64 Inv = (UINT64)(256U - T256);
-  UINT64 Cube = (Inv * Inv * Inv) >> 16;
-  return (Cube >= 256ULL) ? 0U : (UINT32)(256ULL - Cube);
+  UINT64 Sq  = (Inv * Inv) >> 8;
+  UINT64 P4  = (Sq * Sq) >> 8;
+  UINT64 P5  = (P4 * Inv) >> 8;
+  return (P5 >= 256ULL) ? 0U : (UINT32)(256ULL - P5);
 }
 
 /* Full-screen GOP System OS77 Glass Boot Menu with embedded wallpaper, sliding highlight,
@@ -1628,7 +1630,7 @@ ShengShowDynamicBootMenu (
   UINT32  RamGb = ShengDetectRamGb ();
   BOOLEAN Countdown = (TimeoutSec > 0U);
   UINT32  ElapsedSlices = 0U;
-  UINT32  TotalSlices = TimeoutSec * 125U; /* ~8ms per poll slice */
+  UINT32  TotalSlices = TimeoutSec * 250U; /* ~4ms per poll slice (~240 Hz touch cadence) */
 
   /* UI Focus & Animation State:
    *   FocusMode: 0 = OS card (SelectedOs), 1 = Gear button, 2 = Fan Fastboot, 3 = Fan Recovery */
@@ -1679,13 +1681,20 @@ ShengShowDynamicBootMenu (
   for (;;) {
     BOOLEAN NeedAnimateCard = FALSE;
     BOOLEAN NeedAnimateFan  = FALSE;
+    UINT32  PrevSelectedOs  = SelectedOs;
     INT32   FromHlY256      = CurHlY256;
     UINT32  FromFanProg     = FanProg;
     BOOLEAN TargetFanOpen   = FanOpen;
 
-    /* 1. Poll bare-metal NT36532E touch tap */
+    /* 1. Poll bare-metal NT36532E touch tap (drain up to 2 queued frames per tick) */
     INT32 TapX = 0, TapY = 0;
-    if (UseGop && Touch.Ready && ShengTouchPollTap (&Touch, &TapX, &TapY)) {
+    BOOLEAN GotTap = FALSE;
+    if (UseGop && Touch.Ready) {
+      for (UINT32 PollTry = 0U; PollTry < 2U && !GotTap; PollTry++) {
+        GotTap = ShengTouchPollTap (&Touch, &TapX, &TapY);
+      }
+    }
+    if (GotTap) {
       Countdown = FALSE;
       INT32 Hit = SharkyMenuHitTest (&Layout, TapX, TapY, FanOpen ? 1U : 0U);
       if (Hit >= 0 && (UINT32)Hit < OsCount) {
@@ -1694,7 +1703,12 @@ ShengShowDynamicBootMenu (
           NeedAnimateFan = TRUE;
         }
         if (FocusMode == 0U && SelectedOs == (UINT32)Hit) {
-          /* Second tap on active OS row -> boot immediately */
+          /* Tactile confirm pulse (3 frames ~28ms) before booting active OS */
+          for (UINT32 p = 1U; p <= 3U; p++) {
+            SharkyGlassRenderCardAreaEx (&Fb, &Glass, &Layout, (INT32)SelectedOs, (INT32)SelectedOs, 256U, CurHlY256, (p * 255U) / 3U, 255U);
+            ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.CardsBounds);
+            gBS->Stall (9000);
+          }
           ChosenReturnIdx = OsIndices[SelectedOs];
           goto chosen;
         }
@@ -1706,9 +1720,15 @@ ShengShowDynamicBootMenu (
         FocusMode      = TargetFanOpen ? 2U : 0U;
         NeedAnimateFan = TRUE;
       } else if (Hit == SHARKY_HIT_FASTBOOT && FastbootIdx != 0xFFFFFFFFU) {
+        SharkyGlassRenderFanArea (&Fb, &Glass, &Layout, 256U, 0U, 1U, 255U);
+        ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.FanDirtyBounds);
+        gBS->Stall (28000);
         ChosenReturnIdx = FastbootIdx;
         goto chosen;
       } else if (Hit == SHARKY_HIT_RECOVERY && RecoveryIdx != 0xFFFFFFFFU) {
+        SharkyGlassRenderFanArea (&Fb, &Glass, &Layout, 256U, 0U, 2U, 255U);
+        ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.FanDirtyBounds);
+        gBS->Stall (28000);
         ChosenReturnIdx = RecoveryIdx;
         goto chosen;
       } else if (Hit == SHARKY_HIT_NONE && FanOpen) {
@@ -1780,18 +1800,18 @@ ShengShowDynamicBootMenu (
       }
     }
 
-    /* 3. Smooth dirty-rect animations (60fps-paced highlight slide + radial fan expand/collapse) */
+    /* 3. Silky 120fps-class dirty-rect animations (16 frames, quintic ease-out + cross-fade + fan bloom) */
     if (UseGop && (NeedAnimateCard || NeedAnimateFan)) {
       INT32  TargetHlY256 = Layout.CardRect[SelectedOs].Y << 8;
       UINT32 TargetFanP   = TargetFanOpen ? 256U : 0U;
-      UINT32 Frames       = ((FromHlY256 != TargetHlY256) || (FromFanProg != TargetFanP)) ? 12U : 1U;
+      UINT32 Frames       = ((FromHlY256 != TargetHlY256) || (FromFanProg != TargetFanP)) ? 16U : 1U;
 
       for (UINT32 f = 1U; f <= Frames; f++) {
         UINT64 FrameT0 = ShengNowUs ();
         UINT32 T256 = (Frames == 1U) ? 256U : ShengEaseOut256 ((f * 256U) / Frames);
         if (NeedAnimateCard) {
           CurHlY256 = FromHlY256 + (INT32)(((INT64)(TargetHlY256 - FromHlY256) * (INT64)T256) >> 8);
-          SharkyGlassRenderCardArea (&Fb, &Glass, &Layout, (INT32)SelectedOs, CurHlY256, 255U);
+          SharkyGlassRenderCardAreaEx (&Fb, &Glass, &Layout, (INT32)SelectedOs, (INT32)PrevSelectedOs, T256, CurHlY256, 0U, 255U);
           ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.CardsBounds);
         }
         if (NeedAnimateFan) {
@@ -1802,14 +1822,17 @@ ShengShowDynamicBootMenu (
         }
         if (f < Frames) {
           UINT64 ElapsedUs = ShengNowUs () - FrameT0;
-          if (ElapsedUs < 14000ULL) {
-            gBS->Stall ((UINTN)(14000ULL - ElapsedUs)); /* target ~70fps smooth pacing */
+          if (ElapsedUs < 8300ULL) {
+            gBS->Stall ((UINTN)(8300ULL - ElapsedUs)); /* target ~120fps silky pacing */
           }
         }
       }
       CurHlY256 = TargetHlY256;
       FanOpen   = TargetFanOpen;
       FanProg   = TargetFanP;
+      if (Touch.Ready) {
+        ShengTouchDrain (&Touch);
+      }
     } else if (!UseGop && NeedAnimateCard && gST != NULL && gST->ConOut != NULL) {
       gST->ConOut->ClearScreen (gST->ConOut);
       Print (L"\r\n  System OS 77\r\n\r\n");
@@ -1818,7 +1841,7 @@ ShengShowDynamicBootMenu (
       }
     }
 
-    gBS->Stall (8000); /* 8ms (~120 Hz touch poll cadence) */
+    gBS->Stall (4000); /* 4ms (~240 Hz touch poll cadence) */
 
     if (Countdown) {
       ElapsedSlices++;
@@ -1889,6 +1912,55 @@ ShengFlushLogs (IN EFI_FILE_PROTOCOL *Root, IN UINT32 FsIdx, IN CONST CHAR16 *Bo
   }
 }
 
+/* Render a crisp centered pure-white Apple logo on solid black immediately on UEFI entry
+ * (replaces the old Silicium splash while UFS/GPT/wallpaper/touch initialize in ~0.35s). */
+STATIC VOID
+ShengDrawWhiteAppleSplash (VOID)
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = ShengLocateGop ();
+  if (Gop == NULL || Gop->Mode == NULL || Gop->Mode->Info == NULL) { return; }
+  UINT32 W = Gop->Mode->Info->HorizontalResolution;
+  UINT32 H = Gop->Mode->Info->VerticalResolution;
+  UINT32 Stride = Gop->Mode->Info->PixelsPerScanLine;
+  if (W == 0U || H == 0U) { return; }
+  if (Stride < W) { Stride = W; }
+
+  SHARKY_FB Fb;
+  ZeroMem (&Fb, sizeof (Fb));
+  BOOLEAN UseBltOnly = FALSE;
+  UINT32 *TmpBuf = NULL;
+  if (Gop->Mode->FrameBufferBase != 0 &&
+      Gop->Mode->FrameBufferSize >= (UINTN)H * (UINTN)Stride * sizeof (UINT32) &&
+      Gop->Mode->Info->PixelFormat != PixelBltOnly) {
+    Fb.Pixels = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
+    Fb.Width  = W;
+    Fb.Height = H;
+    Fb.Stride = Stride;
+    Fb.Format = (Gop->Mode->Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor)
+                  ? SharkyPixelRgbx : SharkyPixelBgrx;
+  } else if (Gop->Blt != NULL) {
+    TmpBuf = AllocateZeroPool ((UINTN)W * (UINTN)H * sizeof (UINT32));
+    if (TmpBuf == NULL) { return; }
+    Fb.Pixels  = TmpBuf;
+    Fb.Width   = W;
+    Fb.Height  = H;
+    Fb.Stride  = W;
+    Fb.Format  = SharkyPixelBgrx;
+    UseBltOnly = TRUE;
+  } else {
+    return;
+  }
+
+  SharkyMenuClearFramebuffer (&Fb);
+  UINT32 MinDim = (W < H) ? W : H;
+  INT32 LogoSize = (INT32)((MinDim * 320U) / 2032U);
+  if (LogoSize < 96)  { LogoSize = 96; }
+  if (LogoSize > 480) { LogoSize = 480; }
+  SharkyDrawMonoIcon (&Fb, &gSharkyMonoIconMacos, (INT32)(W / 2U), (INT32)(H / 2U), LogoSize, SHARKY_COL_WHITE, 255U);
+  ShengPresentMenu (Gop, &Fb, UseBltOnly, NULL);
+  if (TmpBuf != NULL) { FreePool (TmpBuf); }
+}
+
 STATIC VOID
 ShengTryBootFromAllFs (VOID)
 {
@@ -1897,6 +1969,8 @@ ShengTryBootFromAllFs (VOID)
   EFI_HANDLE  *UfsHandles = NULL;
   UINTN       HandleCount = 0;
   EFI_HANDLE  *Handles = NULL;
+
+  ShengDrawWhiteAppleSplash ();
 
   DEBUG ((DEBUG_ERROR, "[WIN] 1. Connecting UFS controller handle only (SID 0x60 preserved)...\n"));
   if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEdkiiUfsHostControllerProtocolGuid, NULL, &UfsHandleCount, &UfsHandles))) {

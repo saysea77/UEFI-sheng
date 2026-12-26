@@ -1094,18 +1094,23 @@ SharkyDrawGlassRoundedRect (
 
 /* ---------- High-Level Glass Renderers (Full + Fast Dirty-Rect Animations) ---------- */
 
-/* Render bottom-left OS glass card with arbitrary subpixel HighlightY256 (for smooth slide animation). */
+/* Render bottom-left OS glass card with smooth cross-fading text/chevron and optional press pulse. */
 static inline void
-SharkyGlassRenderCardArea (
+SharkyGlassRenderCardAreaEx (
   const SHARKY_FB          *Fb,
   const SHARKY_GLASS_CTX   *Ctx,
   const SHARKY_MENU_LAYOUT *L,
   sharky_i32                Selected,      /* 0..ItemCount-1, or -1 if focus is on gear/fan */
+  sharky_i32                PrevSelected,  /* previous row during slide transition */
+  sharky_u32                Trans256,      /* 0..256 slide progress from PrevSelected -> Selected */
   sharky_i32                HighlightY256, /* Q24.8 Y of sliding highlight bar; <0 => snap to Selected */
+  sharky_u32                PressPulse255, /* 0..255 bright tactile confirmation pulse on Selected */
   sharky_u32                MasterAlpha255
   )
 {
   if (Fb == NULL || L == NULL || L->ItemCount == 0u) { return; }
+  if (Trans256 > 256u) { Trans256 = 256u; }
+  if (PressPulse255 > 255u) { PressPulse255 = 255u; }
   SharkyCopyBgRegion (Fb, Ctx, &L->CardsBounds);
 
   /* Container frosted glass card (ultra-transparent liquid glass base, ~20% dark tint) */
@@ -1118,26 +1123,36 @@ SharkyGlassRenderCardArea (
     1u, MasterAlpha255
     );
 
-  /* Sliding selection glass pill (slightly brighter & crisper than base glass for clear contrast) */
+  /* Sliding selection glass pill (brighter on press confirmation pulse) */
   if (Selected >= 0 && (sharky_u32)Selected < L->ItemCount) {
     sharky_i32 Hy = (HighlightY256 >= 0) ? ((HighlightY256 + 128) >> 8) : L->CardRect[Selected].Y;
+    sharky_u32 PillFillA = 36u + ((PressPulse255 * 44u) / 255u);
+    sharky_u32 PillBdrA  = 122u + ((PressPulse255 * 88u) / 255u);
     SharkyDrawGlassRoundedRect (
       Fb, Ctx,
       L->CardRect[0].X, Hy, L->CardRect[0].W, L->RowH,
       L->RowRadius256, L->BorderWidth256,
-      SHARKY_COL_WHITE, 36u,
-      SHARKY_COL_WHITE, 122u,
+      SHARKY_COL_WHITE, PillFillA,
+      SHARKY_COL_WHITE, PillBdrA,
       0u, MasterAlpha255
       );
   }
 
-  /* Rows: mono icon + label + right chevron on active item */
+  /* Rows: mono icon + label + smoothly cross-faded right chevron */
   sharky_i32 IconOffX = SharkyScaleI32 (34, L->ScaleNum, L->ScaleDen);
   sharky_i32 ChevPadR = SharkyScaleI32 (34, L->ScaleNum, L->ScaleDen);
   for (sharky_u32 i = 0u; i < L->ItemCount; i++) {
     const SHARKY_RECT *R = &L->CardRect[i];
-    sharky_u32 IsSel = (Selected == (sharky_i32)i) ? 1u : 0u;
-    sharky_u32 A = ((IsSel ? 252u : 192u) * MasterAlpha255 + 127u) / 255u;
+    sharky_u32 SelWeight = 0u;
+    if (Selected == (sharky_i32)i && PrevSelected == (sharky_i32)i) {
+      SelWeight = 256u;
+    } else if (Selected == (sharky_i32)i) {
+      SelWeight = Trans256;
+    } else if (PrevSelected == (sharky_i32)i) {
+      SelWeight = 256u - Trans256;
+    }
+    sharky_u32 BaseA = 192u + ((SelWeight * 60u) >> 8);
+    sharky_u32 A = (BaseA * MasterAlpha255 + 127u) / 255u;
     sharky_i32 Cy = R->Y + R->H / 2;
 
     const SHARKY_MONO_ICON *Ic = SharkySelectMonoIcon (L->Labels[i]);
@@ -1151,12 +1166,28 @@ SharkyGlassRenderCardArea (
       SHARKY_COL_WHITE, A
       );
 
-    if (IsSel) {
+    if (SelWeight > 8u) {
       sharky_i32 ChevCx = R->X + R->W - ChevPadR - L->ChevronSize / 2;
-      sharky_u32 Ca = (236u * MasterAlpha255 + 127u) / 255u;
-      SharkyDrawMonoIcon (Fb, &gSharkyMonoIconChevron, ChevCx, Cy, L->ChevronSize, SHARKY_COL_WHITE, Ca);
+      sharky_u32 Ca = (((236u * SelWeight) >> 8) * MasterAlpha255 + 127u) / 255u;
+      if (Ca > 0u) {
+        SharkyDrawMonoIcon (Fb, &gSharkyMonoIconChevron, ChevCx, Cy, L->ChevronSize, SHARKY_COL_WHITE, Ca);
+      }
     }
   }
+}
+
+/* Backward-compatible wrapper */
+static inline void
+SharkyGlassRenderCardArea (
+  const SHARKY_FB          *Fb,
+  const SHARKY_GLASS_CTX   *Ctx,
+  const SHARKY_MENU_LAYOUT *L,
+  sharky_i32                Selected,
+  sharky_i32                HighlightY256,
+  sharky_u32                MasterAlpha255
+  )
+{
+  SharkyGlassRenderCardAreaEx (Fb, Ctx, L, Selected, Selected, 256u, HighlightY256, 0u, MasterAlpha255);
 }
 
 /* Render bottom-right gear button + radial fan-out Fastboot & Recovery glass pills.
@@ -1181,10 +1212,12 @@ SharkyGlassRenderFanArea (
   sharky_i32 GearCx = L->GearRect.X + L->GearRect.W / 2;
   sharky_i32 GearCy = L->GearRect.Y + L->GearRect.H / 2;
 
-  /* 1. Radial fan-out pills when FanProgress256 > 0 */
+  /* 1. Radial fan-out pills when FanProgress256 > 0 (smooth quadratic fade + gentle scale bloom 86%->100%) */
   if (FanProgress256 > 0u) {
-    sharky_u32 FanAlpha = ((FanProgress256 * 255u) >> 8);
+    sharky_u32 QuadP    = (FanProgress256 * FanProgress256) >> 8;
+    sharky_u32 FanAlpha = ((QuadP * 255u) >> 8);
     FanAlpha = (FanAlpha * MasterAlpha255 + 127u) / 255u;
+    sharky_u32 Scale256 = 220u + ((36u * FanProgress256) >> 8); /* 0.86 -> 1.00 */
     sharky_u32 PillFontNum = (L->ScaleNum * 78u) / 100u;
     sharky_i32 FanIconOffX = SharkyScaleI32 (30, L->ScaleNum, L->ScaleDen);
     sharky_i32 FanTextOffX = SharkyScaleI32 (96, L->ScaleNum, L->ScaleDen);
@@ -1200,30 +1233,35 @@ SharkyGlassRenderFanArea (
       /* Interpolate pill center from gear center -> target radial position */
       sharky_i32 CurCx = GearCx + (sharky_i32)(((sharky_i64)(TargetCx - GearCx) * (sharky_i64)FanProgress256) >> 8);
       sharky_i32 CurCy = GearCy + (sharky_i32)(((sharky_i64)(TargetCy - GearCy) * (sharky_i64)FanProgress256) >> 8);
-      sharky_i32 CurX  = CurCx - T->W / 2;
-      sharky_i32 CurY  = CurCy - T->H / 2;
-      sharky_i64 Rad256 = ((sharky_i64)T->H << 7);
+      sharky_i32 CurW  = (sharky_i32)(((sharky_i64)T->W * (sharky_i64)Scale256 + 128) >> 8);
+      sharky_i32 CurH  = (sharky_i32)(((sharky_i64)T->H * (sharky_i64)Scale256 + 128) >> 8);
+      sharky_i32 CurX  = CurCx - CurW / 2;
+      sharky_i32 CurY  = CurCy - CurH / 2;
+      sharky_i64 Rad256 = ((sharky_i64)CurH << 7);
 
       sharky_u32 IsHl = (FanSelected == (k + 1u)) ? 1u : 0u;
       SharkyDrawGlassRoundedRect (
         Fb, Ctx,
-        CurX, CurY, T->W, T->H,
+        CurX, CurY, CurW, CurH,
         Rad256, L->BorderWidth256,
         IsHl ? SHARKY_COL_WHITE : SHARKY_COL_GLASS_PILL,
-        IsHl ? 48u : 56u,
+        IsHl ? 52u : 56u,
         SHARKY_COL_WHITE,
-        IsHl ? 142u : 84u,
+        IsHl ? 156u : 84u,
         1u, FanAlpha
         );
 
-      sharky_u32 ContentA = ((IsHl ? 255u : 228u) * FanAlpha + 127u) / 255u;
-      SharkyDrawMonoIcon (Fb, Ics[k], CurX + FanIconOffX + L->FanIconSize / 2, CurCy, L->FanIconSize, SHARKY_COL_WHITE, ContentA);
-      SharkyDrawAsciiStringAlpha (
-        Fb, Names[k],
-        CurX + FanTextOffX, CurCy, T->W - FanTextOffX - 16,
-        PillFontNum, L->ScaleDen,
-        SHARKY_COL_WHITE, ContentA
-        );
+      if (FanAlpha > 20u) {
+        sharky_u32 ContentA = ((IsHl ? 255u : 228u) * FanAlpha + 127u) / 255u;
+        sharky_i32 DrawX0 = CurCx - T->W / 2;
+        SharkyDrawMonoIcon (Fb, Ics[k], DrawX0 + FanIconOffX + L->FanIconSize / 2, CurCy, L->FanIconSize, SHARKY_COL_WHITE, ContentA);
+        SharkyDrawAsciiStringAlpha (
+          Fb, Names[k],
+          DrawX0 + FanTextOffX, CurCy, T->W - FanTextOffX - 16,
+          PillFontNum, L->ScaleDen,
+          SHARKY_COL_WHITE, ContentA
+          );
+      }
     }
   }
 
@@ -1343,16 +1381,21 @@ SharkyMenuHitTest (
   )
 {
   if (L == NULL) { return SHARKY_HIT_NONE; }
-  sharky_i32 Pad = SharkyScaleI32 (16, L->ScaleNum, L->ScaleDen);
-  if (SharkyPointInRect (&L->GearRect, X, Y, Pad)) {
+  sharky_i32 GearPad = SharkyScaleI32 (28, L->ScaleNum, L->ScaleDen);
+  sharky_i32 FanPad  = SharkyScaleI32 (24, L->ScaleNum, L->ScaleDen);
+  sharky_i32 CardPadX = SharkyScaleI32 (24, L->ScaleNum, L->ScaleDen);
+  sharky_i32 CardPadY = (L->RowGap > 2) ? (L->RowGap / 2 - 1) : 2;
+  if (SharkyPointInRect (&L->GearRect, X, Y, GearPad)) {
     return SHARKY_HIT_GEAR;
   }
   if (FanOpen) {
-    if (SharkyPointInRect (&L->FanFastbootRect, X, Y, Pad)) { return SHARKY_HIT_FASTBOOT; }
-    if (SharkyPointInRect (&L->FanRecoveryRect, X, Y, Pad)) { return SHARKY_HIT_RECOVERY; }
+    if (SharkyPointInRect (&L->FanFastbootRect, X, Y, FanPad)) { return SHARKY_HIT_FASTBOOT; }
+    if (SharkyPointInRect (&L->FanRecoveryRect, X, Y, FanPad)) { return SHARKY_HIT_RECOVERY; }
   }
   for (sharky_u32 i = 0u; i < L->ItemCount; i++) {
-    if (SharkyPointInRect (&L->CardRect[i], X, Y, 4)) {
+    const SHARKY_RECT *R = &L->CardRect[i];
+    if (X >= R->X - CardPadX && X < R->X + R->W + CardPadX &&
+        Y >= R->Y - CardPadY && Y < R->Y + R->H + CardPadY) {
       return (sharky_i32)i;
     }
   }

@@ -47,6 +47,10 @@ typedef struct {
   INT32                  DownY;
   INT32                  LastX;
   INT32                  LastY;
+  INT64                  SumX;
+  INT64                  SumY;
+  UINT32                 DownFrames;
+  UINT32                 MissCount;
   UINT32                 ScreenW;
   UINT32                 ScreenH;
 } SHENG_TOUCH_CTX;
@@ -310,12 +314,68 @@ ShengTouchStart (IN OUT SHENG_TOUCH_CTX *T, IN UINT32 ScreenW, IN UINT32 ScreenH
 
   nvt_touch_reset (T->Core);
   T->Ready = TRUE;
+
+  /* Pre-warm NT36532E 72-frame startup baseline immediately (~250ms) so touch is
+   * 100% responsive from the very first tap the moment the menu appears. */
+  for (UINT32 Warm = 0U; Warm < 180U; Warm++) {
+    UINT8 Pk[NVT_THP_PEEK_LEN];
+    if (nvt_peek_frame_header (&T->Chip, Pk) == 0 && nvt_peek_valid (Pk)) {
+      UINT32 Counter = nvt_peek_counter (Pk);
+      if (Counter != T->LastCounter) {
+        UINT32 PeekType = nvt_peek_type (Pk);
+        if ((PeekType == 2U || PeekType == 4U) && nvt_peek_data_type (Pk) != NVT_DATA_TYPE_AUX) {
+          if (nvt_read_frame (&T->Chip, T->FrameBuf) == 0 && nvt_frame_header_valid (T->FrameBuf)) {
+            T->LastCounter = nvt_frame_counter (T->FrameBuf);
+            nvt_frame_matrix (T->FrameBuf, T->MatrixBuf);
+            struct nvt_contact WarmContacts[4];
+            int Wc = nvt_touch_process (T->Core, T->MatrixBuf, nvt_frame_type (T->FrameBuf), WarmContacts, 4);
+            if (Wc >= 0) {
+              break;
+            }
+          }
+        } else {
+          T->LastCounter = Counter;
+        }
+      }
+    }
+    gBS->Stall (1500);
+  }
+
   DEBUG ((DEBUG_ERROR, "[TCH] NT36532E ready! pid=0x%04x fw=0x%02x clk=%uHz\n",
           FwInfo.pid, FwInfo.fw_ver, (UINT32)Choice.actual_hz));
   return TRUE;
 }
 
-/* Non-blocking single poll step. Returns TRUE with screen pixel coords (*OutTapX, *OutTapY) on finger lift (Tap). */
+/* Drain pending touch frames after an animation so rapid consecutive taps never stick or drop. */
+STATIC VOID
+ShengTouchDrain (IN OUT SHENG_TOUCH_CTX *T)
+{
+  if (T == NULL || !T->Ready) { return; }
+  for (UINT32 i = 0U; i < 4U; i++) {
+    UINT8 Pk[NVT_THP_PEEK_LEN];
+    if (nvt_peek_frame_header (&T->Chip, Pk) != 0 || !nvt_peek_valid (Pk)) { break; }
+    UINT32 Counter = nvt_peek_counter (Pk);
+    if (Counter == T->LastCounter) { break; }
+    UINT32 PeekType = nvt_peek_type (Pk);
+    if ((PeekType == 2U || PeekType == 4U) && nvt_peek_data_type (Pk) != NVT_DATA_TYPE_AUX) {
+      if (nvt_read_frame (&T->Chip, T->FrameBuf) == 0 && nvt_frame_header_valid (T->FrameBuf)) {
+        T->LastCounter = nvt_frame_counter (T->FrameBuf);
+        nvt_frame_matrix (T->FrameBuf, T->MatrixBuf);
+        struct nvt_contact Tmp[4];
+        int Cnt = nvt_touch_process (T->Core, T->MatrixBuf, nvt_frame_type (T->FrameBuf), Tmp, 4);
+        if (Cnt == 0) {
+          T->FingerDown = FALSE;
+          T->DownFrames = 0U;
+          T->MissCount  = 0U;
+        }
+      }
+    } else {
+      T->LastCounter = Counter;
+    }
+  }
+}
+
+/* Non-blocking single poll step. Returns TRUE with stable screen pixel coords (*OutTapX, *OutTapY) on finger lift (Tap). */
 STATIC BOOLEAN
 ShengTouchPollTap (IN OUT SHENG_TOUCH_CTX *T, OUT INT32 *OutTapX, OUT INT32 *OutTapY)
 {
@@ -346,7 +406,6 @@ ShengTouchPollTap (IN OUT SHENG_TOUCH_CTX *T, OUT INT32 *OutTapX, OUT INT32 *Out
   struct nvt_contact Contacts[4];
   int Count = nvt_touch_process (T->Core, T->MatrixBuf, nvt_frame_type (T->FrameBuf), Contacts, 4);
   if (Count < 0) {
-    /* Still collecting initial 72-frame startup baseline (~0.6s) */
     return FALSE;
   }
 
@@ -360,21 +419,39 @@ ShengTouchPollTap (IN OUT SHENG_TOUCH_CTX *T, OUT INT32 *OutTapX, OUT INT32 *Out
     if (RawY > 20319) { RawY = 20319; }
     INT32 Px = (INT32)(((INT64)RawX * (INT64)T->ScreenW) / 30480);
     INT32 Py = (INT32)(((INT64)(20319 - RawY) * (INT64)T->ScreenH) / 20320);
+    T->MissCount = 0U;
     if (!T->FingerDown) {
       T->FingerDown = TRUE;
-      T->DownX = Px;
-      T->DownY = Py;
+      T->DownX      = Px;
+      T->DownY      = Py;
+      T->SumX       = Px;
+      T->SumY       = Py;
+      T->DownFrames = 1U;
+    } else if (T->DownFrames < 3U) {
+      /* Average first 3 solid frames to eliminate touch-down edge jitter and lift-off drift */
+      T->SumX += Px;
+      T->SumY += Py;
+      T->DownFrames++;
+      T->DownX = (INT32)(T->SumX / (INT64)T->DownFrames);
+      T->DownY = (INT32)(T->SumY / (INT64)T->DownFrames);
     }
     T->LastX = Px;
     T->LastY = Py;
     return FALSE;
   }
 
-  /* Finger lifted -> fire tap event */
+  /* Finger lifted: require 2 consecutive empty frames (~8ms debounce) to prevent mid-press glitch */
   if (T->FingerDown) {
+    T->MissCount++;
+    if (T->MissCount < 2U) {
+      return FALSE;
+    }
     T->FingerDown = FALSE;
-    if (OutTapX != NULL) { *OutTapX = T->LastX; }
-    if (OutTapY != NULL) { *OutTapY = T->LastY; }
+    T->MissCount  = 0U;
+    T->DownFrames = 0U;
+    /* Use stable down centroid (DownX, DownY) so lift-off roll never drifts off target */
+    if (OutTapX != NULL) { *OutTapX = T->DownX; }
+    if (OutTapY != NULL) { *OutTapY = T->DownY; }
     return TRUE;
   }
   return FALSE;
