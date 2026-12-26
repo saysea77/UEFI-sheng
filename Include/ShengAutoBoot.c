@@ -1493,6 +1493,12 @@ ShengEaseOut256 (UINT32 T256)
   return (P5 >= 256ULL) ? 0U : (UINT32)(256ULL - P5);
 }
 
+/* Pre-decoded System OS 77 wallpaper buffer shared between early splash and boot menu */
+STATIC UINT32              *gShengPreBgBuf = NULL;
+STATIC UINT32               gShengPreBgW   = 0U;
+STATIC UINT32               gShengPreBgH   = 0U;
+STATIC SHARKY_PIXEL_FORMAT  gShengPreBgFmt = SharkyPixelBgrx;
+
 /* Full-screen GOP System OS77 Glass Boot Menu with embedded wallpaper, sliding highlight,
  * radial fan-out Fastboot/Recovery gear menu, NT36532E touch + hardware key dual input. */
 STATIC UINT32
@@ -1513,6 +1519,7 @@ ShengShowDynamicBootMenu (
     DefaultIndex = 0U;
   }
   if (AutoBootImmediate) {
+    if (gShengPreBgBuf != NULL) { FreePool (gShengPreBgBuf); gShengPreBgBuf = NULL; }
     ShengClearScreenToBlack (Gop);
     return DefaultIndex;
   }
@@ -1644,22 +1651,38 @@ ShengShowDynamicBootMenu (
     CurHlY256 = Layout.CardRect[SelectedOs].Y << 8;
 
     UINTN BgBytes = (UINTN)Fb.Width * (UINTN)Fb.Height * sizeof (UINT32);
-    BgBuf   = AllocatePool (BgBytes);
     BlurBuf = AllocatePool (BgBytes);
-    UINT8 *JpgTmp = AllocatePool ((UINTN)SHARKY_WALLPAPER_WIDTH * (UINTN)SHARKY_WALLPAPER_HEIGHT * 3U);
-    if (BgBuf != NULL) {
-      SharkyGlassPrepare (&Glass, &Fb, &Layout, BgBuf, BlurBuf, JpgTmp);
-    }
-    if (JpgTmp != NULL) {
-      FreePool (JpgTmp);
+    if (gShengPreBgBuf != NULL &&
+        gShengPreBgW == Fb.Width &&
+        gShengPreBgH == Fb.Height &&
+        gShengPreBgFmt == Fb.Format) {
+      /* Reuse the exact full-3K wallpaper already displayed during early boot (zero double-decode, seamless fade-in!) */
+      BgBuf          = gShengPreBgBuf;
+      gShengPreBgBuf = NULL;
+      gShengPreBgW   = 0U;
+      gShengPreBgH   = 0U;
+      SharkyGlassPrepareFromBg (&Glass, &Fb, &Layout, BgBuf, BlurBuf);
+    } else {
+      if (gShengPreBgBuf != NULL) {
+        FreePool (gShengPreBgBuf);
+        gShengPreBgBuf = NULL;
+      }
+      BgBuf = AllocatePool (BgBytes);
+      UINT8 *JpgTmp = AllocatePool ((UINTN)SHARKY_WALLPAPER_WIDTH * (UINTN)SHARKY_WALLPAPER_HEIGHT * 3U);
+      if (BgBuf != NULL) {
+        SharkyGlassPrepare (&Glass, &Fb, &Layout, BgBuf, BlurBuf, JpgTmp);
+      }
+      if (JpgTmp != NULL) {
+        FreePool (JpgTmp);
+      }
     }
 
-    /* Smooth 5-frame fade-in over wallpaper (~80ms) */
-    for (UINT32 Step = 1U; Step <= 5U; Step++) {
-      UINT32 Alpha = (Step == 5U) ? 255U : ((Step * 255U) / 5U);
+    /* Smooth 6-frame glass card fade-in directly over the already-displayed wallpaper */
+    for (UINT32 Step = 1U; Step <= 6U; Step++) {
+      UINT32 Alpha = (Step == 6U) ? 255U : ((Step * 255U) / 6U);
       SharkyGlassRenderFull (&Fb, &Glass, &Layout, (INT32)SelectedOs, CurHlY256, 0U, 0U, 0U, Alpha);
       ShengPresentMenu (Gop, &Fb, UseBltOnly, NULL);
-      if (Step < 5U) { gBS->Stall (12000); }
+      if (Step < 6U) { gBS->Stall (10000); }
     }
   } else if (gST != NULL && gST->ConOut != NULL) {
     gST->ConOut->ClearScreen (gST->ConOut);
@@ -1912,10 +1935,11 @@ ShengFlushLogs (IN EFI_FILE_PROTOCOL *Root, IN UINT32 FsIdx, IN CONST CHAR16 *Bo
   }
 }
 
-/* Render a crisp centered pure-white Apple logo on solid black immediately on UEFI entry
- * (replaces the old Silicium splash while UFS/GPT/wallpaper/touch initialize in ~0.35s). */
+/* Render the crisp full-resolution System OS 77 wallpaper immediately on UEFI entry
+ * (replaces the old Silicium splash while UFS/GPT/OS discovery runs, then seamlessly
+ * hands the decoded buffer to ShengShowDynamicBootMenu so glass cards fade in with zero flash). */
 STATIC VOID
-ShengDrawWhiteAppleSplash (VOID)
+ShengDrawWallpaperSplash (VOID)
 {
   EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = ShengLocateGop ();
   if (Gop == NULL || Gop->Mode == NULL || Gop->Mode->Info == NULL) { return; }
@@ -1925,40 +1949,60 @@ ShengDrawWhiteAppleSplash (VOID)
   if (W == 0U || H == 0U) { return; }
   if (Stride < W) { Stride = W; }
 
-  SHARKY_FB Fb;
-  ZeroMem (&Fb, sizeof (Fb));
   BOOLEAN UseBltOnly = FALSE;
-  UINT32 *TmpBuf = NULL;
+  SHARKY_PIXEL_FORMAT PixFmt = SharkyPixelBgrx;
   if (Gop->Mode->FrameBufferBase != 0 &&
       Gop->Mode->FrameBufferSize >= (UINTN)H * (UINTN)Stride * sizeof (UINT32) &&
       Gop->Mode->Info->PixelFormat != PixelBltOnly) {
-    Fb.Pixels = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
-    Fb.Width  = W;
-    Fb.Height = H;
-    Fb.Stride = Stride;
-    Fb.Format = (Gop->Mode->Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor)
-                  ? SharkyPixelRgbx : SharkyPixelBgrx;
+    if (Gop->Mode->Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor) {
+      PixFmt = SharkyPixelRgbx;
+    } else if (Gop->Mode->Info->PixelFormat == PixelBitMask &&
+               Gop->Mode->Info->PixelInformation.RedMask == 0x000000FFU &&
+               Gop->Mode->Info->PixelInformation.BlueMask == 0x00FF0000U) {
+      PixFmt = SharkyPixelRgbx;
+    }
   } else if (Gop->Blt != NULL) {
-    TmpBuf = AllocateZeroPool ((UINTN)W * (UINTN)H * sizeof (UINT32));
-    if (TmpBuf == NULL) { return; }
-    Fb.Pixels  = TmpBuf;
-    Fb.Width   = W;
-    Fb.Height  = H;
-    Fb.Stride  = W;
-    Fb.Format  = SharkyPixelBgrx;
     UseBltOnly = TRUE;
   } else {
     return;
   }
 
-  SharkyMenuClearFramebuffer (&Fb);
-  UINT32 MinDim = (W < H) ? W : H;
-  INT32 LogoSize = (INT32)((MinDim * 320U) / 2032U);
-  if (LogoSize < 96)  { LogoSize = 96; }
-  if (LogoSize > 480) { LogoSize = 480; }
-  SharkyDrawMonoIcon (&Fb, &gSharkyMonoIconMacos, (INT32)(W / 2U), (INT32)(H / 2U), LogoSize, SHARKY_COL_WHITE, 255U);
-  ShengPresentMenu (Gop, &Fb, UseBltOnly, NULL);
-  if (TmpBuf != NULL) { FreePool (TmpBuf); }
+  UINTN BgBytes = (UINTN)W * (UINTN)H * sizeof (UINT32);
+  UINT32 *BgBuf = AllocatePool (BgBytes);
+  UINT8  *JpgTmp = AllocatePool ((UINTN)SHARKY_WALLPAPER_WIDTH * (UINTN)SHARKY_WALLPAPER_HEIGHT * 3U);
+  if (BgBuf == NULL) {
+    if (JpgTmp != NULL) { FreePool (JpgTmp); }
+    return;
+  }
+
+  SharkyGlassDecodeWallpaper (BgBuf, W, H, PixFmt, JpgTmp);
+  if (JpgTmp != NULL) { FreePool (JpgTmp); }
+
+  if (UseBltOnly) {
+    SHARKY_FB Fb;
+    ZeroMem (&Fb, sizeof (Fb));
+    Fb.Pixels = BgBuf;
+    Fb.Width  = W;
+    Fb.Height = H;
+    Fb.Stride = W;
+    Fb.Format = PixFmt;
+    ShengPresentMenu (Gop, &Fb, TRUE, NULL);
+  } else {
+    UINT32 *HwFb = (UINT32 *)(UINTN)Gop->Mode->FrameBufferBase;
+    if (HwFb != NULL) {
+      UINTN RowBytes = (UINTN)W * sizeof (UINT32);
+      for (UINT32 Row = 0U; Row < H; Row++) {
+        CopyMem (HwFb + (UINTN)Row * (UINTN)Stride, BgBuf + (UINTN)Row * (UINTN)W, RowBytes);
+      }
+      WriteBackDataCacheRange (HwFb, (UINTN)H * (UINTN)Stride * sizeof (UINT32));
+    }
+  }
+
+  if (gShengPreBgBuf != NULL) { FreePool (gShengPreBgBuf); }
+  gShengPreBgBuf = BgBuf;
+  gShengPreBgW   = W;
+  gShengPreBgH   = H;
+  gShengPreBgFmt = PixFmt;
 }
 
 STATIC VOID
@@ -1970,7 +2014,7 @@ ShengTryBootFromAllFs (VOID)
   UINTN       HandleCount = 0;
   EFI_HANDLE  *Handles = NULL;
 
-  ShengDrawWhiteAppleSplash ();
+  ShengDrawWallpaperSplash ();
 
   DEBUG ((DEBUG_ERROR, "[WIN] 1. Connecting UFS controller handle only (SID 0x60 preserved)...\n"));
   if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEdkiiUfsHostControllerProtocolGuid, NULL, &UfsHandleCount, &UfsHandles))) {

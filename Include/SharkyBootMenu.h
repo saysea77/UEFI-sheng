@@ -899,27 +899,18 @@ SharkyBoxBlurRegion (
   }
 }
 
-/* Decode embedded wallpaper into BgBuf, apply subtle legibility vignette, and pre-blur glass regions into BlurBuf. */
+/* Decode embedded wallpaper into BgBuf with subtle legibility vignette. */
 static inline void
-SharkyGlassPrepare (
-  SHARKY_GLASS_CTX         *Ctx,
-  const SHARKY_FB          *Fb,
-  const SHARKY_MENU_LAYOUT *L,
-  sharky_u32               *BgBuf,
-  sharky_u32               *BlurBuf,
-  sharky_u8                *JpgRgbTmp /* >= SHARKY_WALLPAPER_WIDTH * SHARKY_WALLPAPER_HEIGHT * 3 */
+SharkyGlassDecodeWallpaper (
+  sharky_u32         *BgBuf,
+  sharky_u32          W,
+  sharky_u32          H,
+  SHARKY_PIXEL_FORMAT Format,
+  sharky_u8          *JpgRgbTmp /* >= SHARKY_WALLPAPER_WIDTH * SHARKY_WALLPAPER_HEIGHT * 3 */
   )
 {
-  if (Ctx == NULL || Fb == NULL || L == NULL || BgBuf == NULL) { return; }
-  Ctx->BgPixels   = BgBuf;
-  Ctx->BlurPixels = (BlurBuf != NULL) ? BlurBuf : BgBuf;
-  Ctx->Width      = Fb->Width;
-  Ctx->Height     = Fb->Height;
-  Ctx->Format     = Fb->Format;
-  Ctx->Ready      = 0u;
+  if (BgBuf == NULL || W == 0u || H == 0u) { return; }
 
-  sharky_u32 W = Fb->Width;
-  sharky_u32 H = Fb->Height;
   sharky_u32 JpgOk = 0u;
   if (JpgRgbTmp != NULL) {
     JpgOk = SharkyJpegDecodeRgb24 (
@@ -971,8 +962,8 @@ SharkyGlassPrepare (
         sharky_u32 R = (P00[0] * W00 + P10[0] * W10 + P01[0] * W01 + P11[0] * W11 + 32768u) >> 16;
         sharky_u32 G = (P00[1] * W00 + P10[1] * W10 + P01[1] * W01 + P11[1] * W11 + 32768u) >> 16;
         sharky_u32 B = (P00[2] * W00 + P10[2] * W10 + P01[2] * W01 + P11[2] * W11 + 32768u) >> 16;
-        sharky_u32 Px = SharkyPackRgb (Fb->Format, (sharky_u8)R, (sharky_u8)G, (sharky_u8)B);
-        if (VigA > 0u) { Px = SharkyBlendRgb (Fb->Format, Px, 0x080A10u, VigA); }
+        sharky_u32 Px = SharkyPackRgb (Format, (sharky_u8)R, (sharky_u8)G, (sharky_u8)B);
+        if (VigA > 0u) { Px = SharkyBlendRgb (Format, Px, 0x080A10u, VigA); }
         DstRow[x] = Px;
       }
     }
@@ -983,22 +974,57 @@ SharkyGlassPrepare (
       sharky_u8 R = (sharky_u8)(12u + (t * 14u) / 255u);
       sharky_u8 G = (sharky_u8)(14u + (t * 10u) / 255u);
       sharky_u8 B = (sharky_u8)(22u + (t * 18u) / 255u);
-      sharky_u32 Px = SharkyPackRgb (Fb->Format, R, G, B);
+      sharky_u32 Px = SharkyPackRgb (Format, R, G, B);
       sharky_u32 *DstRow = BgBuf + (sharky_usize)y * (sharky_usize)W;
       for (sharky_u32 x = 0u; x < W; x++) { DstRow[x] = Px; }
     }
   }
+}
+
+/* Pre-blur glass regions using an already-decoded BgBuf. */
+static inline void
+SharkyGlassPrepareFromBg (
+  SHARKY_GLASS_CTX         *Ctx,
+  const SHARKY_FB          *Fb,
+  const SHARKY_MENU_LAYOUT *L,
+  sharky_u32               *BgBuf,
+  sharky_u32               *BlurBuf
+  )
+{
+  if (Ctx == NULL || Fb == NULL || L == NULL || BgBuf == NULL) { return; }
+  Ctx->BgPixels   = BgBuf;
+  Ctx->BlurPixels = (BlurBuf != NULL) ? BlurBuf : BgBuf;
+  Ctx->Width      = Fb->Width;
+  Ctx->Height     = Fb->Height;
+  Ctx->Format     = Fb->Format;
+  Ctx->Ready      = 0u;
 
   /* Localized frosted glass blur over the 3 glass regions only (fast!) */
   if (BlurBuf != NULL) {
     sharky_i32 BlurRad = SharkyScaleI32 (18, L->ScaleNum, L->ScaleDen);
     if (BlurRad < 4)  { BlurRad = 4; }
     if (BlurRad > 24) { BlurRad = 24; }
-    SharkyBoxBlurRegion (BgBuf, BlurBuf, W, H, Fb->Format, &L->PillRect,       BlurRad);
-    SharkyBoxBlurRegion (BgBuf, BlurBuf, W, H, Fb->Format, &L->CardsBounds,    BlurRad);
-    SharkyBoxBlurRegion (BgBuf, BlurBuf, W, H, Fb->Format, &L->FanDirtyBounds, BlurRad);
+    SharkyBoxBlurRegion (BgBuf, BlurBuf, Fb->Width, Fb->Height, Fb->Format, &L->PillRect,       BlurRad);
+    SharkyBoxBlurRegion (BgBuf, BlurBuf, Fb->Width, Fb->Height, Fb->Format, &L->CardsBounds,    BlurRad);
+    SharkyBoxBlurRegion (BgBuf, BlurBuf, Fb->Width, Fb->Height, Fb->Format, &L->FanDirtyBounds, BlurRad);
   }
   Ctx->Ready = 1u;
+}
+
+/* Decode embedded wallpaper into BgBuf, apply subtle legibility vignette, and pre-blur glass regions into BlurBuf. */
+static inline void
+SharkyGlassPrepare (
+  SHARKY_GLASS_CTX         *Ctx,
+  const SHARKY_FB          *Fb,
+  const SHARKY_MENU_LAYOUT *L,
+  sharky_u32               *BgBuf,
+  sharky_u32               *BlurBuf,
+  sharky_u8                *JpgRgbTmp /* >= SHARKY_WALLPAPER_WIDTH * SHARKY_WALLPAPER_HEIGHT * 3 */
+  )
+{
+  if (Ctx == NULL || Fb == NULL || L == NULL || BgBuf == NULL) { return; }
+  SharkyGlassDecodeWallpaper (BgBuf, Fb->Width, Fb->Height, Fb->Format, JpgRgbTmp);
+  SharkyGlassPrepareFromBg (Ctx, Fb, L, BgBuf, BlurBuf);
 }
 
 /* ---------- Frosted Glass Primitive ---------- */
