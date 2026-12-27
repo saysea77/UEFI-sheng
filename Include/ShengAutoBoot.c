@@ -2391,6 +2391,16 @@ ShengTryBootFromAllFs (VOID)
     SharkyCopyLabel (It->Label, sizeof (It->Label), (Cfg.FastbootLabel[0] != '\0') ? Cfg.FastbootLabel : "Fastboot");
   }
 
+  /* Always place Android/HyperOS strictly at slot 0: Android -> Windows -> macOS -> Recovery -> Fastboot */
+  for (UINT32 I = 1U; I < ItemCount; I++) {
+    if (Items[I].Action == SharkyActionHyperOs) {
+      SHARKY_MENU_ITEM AndroidItem = Items[I];
+      for (UINT32 J = I; J > 0U; J--) { Items[J] = Items[J - 1U]; }
+      Items[0] = AndroidItem;
+      break;
+    }
+  }
+
   /* Resolve optional default= selection from \sharky-boot.cfg */
   UINT32 DefaultIdx = 0U;
   if (Cfg.DefaultMatch[0] != '\0') {
@@ -2403,7 +2413,16 @@ ShengTryBootFromAllFs (VOID)
   }
 
   /* Preserve unattended WinPE staging fast-path when ONLY WinPE is staged (no Win11/Linux) */
-  BOOLEAN AutoWinPeFast = (!HasWin11 && HasWinPe && !HasOtherEfi && ItemCount > 0 && Items[0].Action == SharkyActionEfi);
+  BOOLEAN AutoWinPeFast = FALSE;
+  if (!HasWin11 && HasWinPe && !HasOtherEfi) {
+    for (UINT32 I = 0U; I < ItemCount; I++) {
+      if (Items[I].Action == SharkyActionEfi) {
+        DefaultIdx = I;
+        AutoWinPeFast = TRUE;
+        break;
+      }
+    }
+  }
   UINT32 ChosenIdx = ShengShowDynamicBootMenu (Items, ItemCount, DefaultIdx, Cfg.TimeoutSec, AutoWinPeFast);
   SHARKY_MENU_ITEM *Chosen = &Items[ChosenIdx];
 
