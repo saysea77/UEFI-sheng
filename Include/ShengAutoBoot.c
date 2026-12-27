@@ -2032,6 +2032,65 @@ ShengDisarmGopLogoGuard (VOID)
   }
 }
 
+/* Strip ACPI BGRT (Project Silicium OEM BootLogo) after ReadyToBoot so Windows bootmgfw.efi
+ * renders the genuine native Windows 11 blue 4-pane logo + spinner animation instead of Si logo. */
+typedef struct {
+  UINT32 Signature;
+  UINT32 Length;
+  UINT8  Revision;
+  UINT8  Checksum;
+  UINT8  OemId[6];
+  UINT64 OemTableId;
+  UINT32 OemRevision;
+  UINT32 CreatorId;
+  UINT32 CreatorRevision;
+} SHENG_ACPI_HDR;
+
+typedef EFI_STATUS (EFIAPI *SHENG_ACPI_UNINSTALL) (IN VOID *This, IN UINTN TableKey);
+typedef struct {
+  VOID                 *InstallAcpiTable;
+  SHENG_ACPI_UNINSTALL  UninstallAcpiTable;
+} SHENG_ACPI_TABLE_PROTO;
+
+typedef EFI_STATUS (EFIAPI *SHENG_ACPI_GET_TABLE) (IN UINTN Index, OUT SHENG_ACPI_HDR **Table, OUT UINT32 *Version, OUT UINTN *TableKey);
+typedef struct {
+  UINT32                AcpiVersion;
+  SHENG_ACPI_GET_TABLE  GetAcpiTable;
+} SHENG_ACPI_SDT_PROTO;
+
+STATIC VOID
+ShengStripAcpiBgrt (VOID)
+{
+  STATIC EFI_GUID AcpiTableGuid = { 0xffe06bdd, 0x6107, 0x46a6, { 0x7b, 0xb2, 0x5a, 0x9c, 0x7e, 0xc5, 0x27, 0x5c } };
+  STATIC EFI_GUID AcpiSdtGuid   = { 0xeb97088e, 0xcfdf, 0x49c6, { 0xbe, 0x4b, 0xd9, 0x06, 0xa5, 0xb2, 0x0e, 0x86 } };
+  SHENG_ACPI_TABLE_PROTO *AcpiTbl = NULL;
+  SHENG_ACPI_SDT_PROTO   *AcpiSdt = NULL;
+  if (EFI_ERROR (gBS->LocateProtocol (&AcpiTableGuid, NULL, (VOID **)&AcpiTbl)) || AcpiTbl == NULL) { return; }
+  if (EFI_ERROR (gBS->LocateProtocol (&AcpiSdtGuid, NULL, (VOID **)&AcpiSdt)) || AcpiSdt == NULL) { return; }
+  for (UINTN Pass = 0U; Pass < 4U; Pass++) {
+    BOOLEAN Removed = FALSE;
+    for (UINTN Idx = 0U; Idx < 64U; Idx++) {
+      SHENG_ACPI_HDR *Hdr = NULL;
+      UINT32 Ver = 0U;
+      UINTN Key = 0U;
+      if (EFI_ERROR (AcpiSdt->GetAcpiTable (Idx, &Hdr, &Ver, &Key)) || Hdr == NULL) { break; }
+      if (Hdr->Signature == 0x54524742U) { /* 'BGRT' */
+        (VOID)AcpiTbl->UninstallAcpiTable (AcpiTbl, Key);
+        Removed = TRUE;
+        break;
+      }
+    }
+    if (!Removed) { break; }
+  }
+  /* Clear screen to pure black before handing off to Windows bootmgfw.efi */
+  EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop = NULL;
+  if (!EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop)) &&
+      Gop != NULL && Gop->Mode != NULL && Gop->Mode->Info != NULL && Gop->Blt != NULL) {
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL Black = { 0, 0, 0, 0 };
+    (VOID)Gop->Blt (Gop, &Black, EfiBltVideoFill, 0, 0, 0, 0,
+                    Gop->Mode->Info->HorizontalResolution, Gop->Mode->Info->VerticalResolution, 0);
+  }
+}
 STATIC VOID
 ShengTryBootFromAllFs (VOID)
 {
@@ -2477,6 +2536,7 @@ ShengTryBootFromAllFs (VOID)
     DEBUG ((DEBUG_ERROR, "[WIN] 3. Booting '%a' (%s) on FS[%u], ReadyToBoot & LoadImage...\n",
             Chosen->Label, Chosen->EfiPath, Chosen->FsIndex));
     EfiSignalEventReadyToBoot ();
+    ShengStripAcpiBgrt ();
     Status = gBS->LoadImage (TRUE, gImageHandle, DevPath, NULL, 0, &ImageHandle);
     DEBUG ((DEBUG_ERROR, "[WIN] 4. LoadImage -> %r\n", Status));
     if (!EFI_ERROR (Status)) {
