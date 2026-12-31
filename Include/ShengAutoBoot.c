@@ -139,6 +139,59 @@ ShengWriteMiscBcbEx (IN CONST CHAR8 *Command, IN CONST CHAR8 *StatusTag)
   return WriteStatus;
 }
 
+/* Write 2-block (8192B) misc BCB to LUN 0 misc (LBA 1024 + LBA 1025), preserving LBA 1026 (SHENG_VER:). */
+STATIC EFI_STATUS
+ShengWriteMiscBcb2Blocks (IN CONST CHAR8 *Command, IN CONST CHAR8 *StatusTag, IN CONST CHAR8 *Lba1Tag)
+{
+  EFI_STATUS  Status;
+  UINTN       HandleCount = 0;
+  EFI_HANDLE  *Handles = NULL;
+
+  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR (Status) || Handles == NULL) {
+    return Status;
+  }
+
+  EFI_STATUS WriteStatus = EFI_NOT_FOUND;
+  for (UINTN I = 0; I < HandleCount; I++) {
+    EFI_BLOCK_IO_PROTOCOL *BlkIo = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[I], &gEfiBlockIoProtocolGuid, (VOID **)&BlkIo)) ||
+        BlkIo == NULL || BlkIo->Media == NULL || !BlkIo->Media->MediaPresent) {
+      continue;
+    }
+    if (!BlkIo->Media->LogicalPartition &&
+        BlkIo->Media->BlockSize == 4096 &&
+        BlkIo->Media->LastBlock > 10000000ULL) {
+      UINT8 *Buf = AllocateZeroPool (8192);
+      if (Buf != NULL) {
+        if (Command != NULL) {
+          UINTN CmdLen = AsciiStrLen (Command);
+          if (CmdLen > 31) CmdLen = 31;
+          CopyMem (Buf, Command, CmdLen);
+        }
+        if (StatusTag != NULL) {
+          UINTN StLen = AsciiStrLen (StatusTag);
+          if (StLen > 31) StLen = 31;
+          CopyMem (Buf + 32, StatusTag, StLen);
+        }
+        if (Lba1Tag != NULL && Lba1Tag[0] != '\0') {
+          UINTN TagLen = AsciiStrLen (Lba1Tag);
+          if (TagLen > 31) TagLen = 31;
+          CopyMem (Buf + 4096, Lba1Tag, TagLen);
+        }
+        WriteStatus = BlkIo->WriteBlocks (BlkIo, BlkIo->Media->MediaId, 1024ULL, 8192, Buf);
+        if (!EFI_ERROR (WriteStatus)) {
+          BlkIo->FlushBlocks (BlkIo);
+        }
+        FreePool (Buf);
+      }
+      break;
+    }
+  }
+  FreePool (Handles);
+  return WriteStatus;
+}
+
 STATIC EFI_STATUS
 ShengWriteMiscBcb (IN CONST CHAR8 *Command)
 {
@@ -217,10 +270,14 @@ ShengSetPmicRebootReason (IN UINT8 Reason)
 STATIC VOID
 ShengBcbReboot (IN CONST CHAR8 *Command)
 {
-  if (SharkyStrCaseEq (Command, "boot-recovery")) {
-    /* Mark status="SHKY_REC_DONE" so even if a Recovery does not clear misc BCB,
-     * the next normal reboot sees SHKY_REC_DONE, clears misc, and never bootloops. */
-    (VOID)ShengWriteMiscBcbEx ("boot-recovery", "SHKY_REC_DONE");
+  BOOLEAN IsOta = SharkyStrCaseEq (Command, "boot-ota");
+  BOOLEAN IsRec = SharkyStrCaseEq (Command, "boot-recovery");
+  if (IsOta) {
+    /* LBA 0: boot-recovery + SHKY_REC_DONE; LBA 1: SHENG_OTA_GO (triggers 3K HyperOS OTA center) */
+    (VOID)ShengWriteMiscBcb2Blocks ("boot-recovery", "SHKY_REC_DONE", "SHENG_OTA_GO");
+  } else if (IsRec) {
+    /* LBA 0: boot-recovery + SHKY_REC_DONE; LBA 1: cleared so sheng_dispatch enters Rec OS 77 cleanly */
+    (VOID)ShengWriteMiscBcb2Blocks ("boot-recovery", "SHKY_REC_DONE", "");
   } else {
     (VOID)ShengWriteMiscBcb (Command);
   }
@@ -229,7 +286,7 @@ ShengBcbReboot (IN CONST CHAR8 *Command)
      * and enters Fastboot cleanly in 4s via PMK8550 SDAM0 0x71:0x48 mode-bootloader (2)
      * + ClearDloadAndSdi + cold PSCI_SYSTEM_RESET (identical to Linux /bin/rebootbl). */
     ShengSetPmicRebootReason (BR_REBOOT_BOOTLOADER);
-  } else if (SharkyStrCaseEq (Command, "boot-recovery")) {
+  } else if (IsRec || IsOta) {
     /* GKI v4 recovery_a has KERNEL_SZ=0 and boots with boot_a's kernel;
      * write one-shot SDAM2 "SHKY" magic so BootShim.Dualboot.S chains to the Linux kernel
      * (and clears "SHKY" immediately so rebooting from Recovery returns to Sharky Boot Menu). */
@@ -1133,7 +1190,8 @@ typedef enum {
   SharkyActionHyperOs  = 1,
   SharkyActionFastboot = 2,
   SharkyActionRecovery = 3,
-  SharkyActionMacOs    = 4
+  SharkyActionMacOs    = 4,
+  SharkyActionOta      = 5
 } SHARKY_ENTRY_ACTION;
 
 /* Detect whether the GPT "linux" partition (macOS UniXNU root) exists on any 4K UFS LUN. */
@@ -1524,18 +1582,21 @@ ShengShowDynamicBootMenu (
     return DefaultIndex;
   }
 
-  /* Split OS items (displayed in bottom-left glass card) from Recovery/Fastboot (bottom-right gear radial fan). */
+  /* Split OS items (displayed in bottom-left glass card) from OTA/Recovery/Fastboot (bottom-right gear radial fan). */
   UINT32 OsIndices[SHARKY_MENU_MAX_ITEMS];
   CONST CHAR8 *OsLabels[SHARKY_MENU_MAX_ITEMS];
   UINT32 OsCount = 0U;
   UINT32 RecoveryIdx = 0xFFFFFFFFU;
   UINT32 FastbootIdx = 0xFFFFFFFFU;
+  UINT32 OtaIdx      = 0xFFFFFFFFU;
 
   for (UINT32 I = 0U; I < ItemCount; I++) {
     if (Items[I].Action == SharkyActionRecovery && RecoveryIdx == 0xFFFFFFFFU) {
       RecoveryIdx = I;
     } else if (Items[I].Action == SharkyActionFastboot && FastbootIdx == 0xFFFFFFFFU) {
       FastbootIdx = I;
+    } else if (Items[I].Action == SharkyActionOta && OtaIdx == 0xFFFFFFFFU) {
+      OtaIdx = I;
     } else if (OsCount < SHARKY_MENU_MAX_ITEMS) {
       OsIndices[OsCount] = I;
       OsLabels[OsCount]  = Items[I].Label;
@@ -1740,8 +1801,14 @@ ShengShowDynamicBootMenu (
         NeedAnimateCard = TRUE;
       } else if (Hit == SHARKY_HIT_GEAR) {
         TargetFanOpen  = !FanOpen;
-        FocusMode      = TargetFanOpen ? 2U : 0U;
+        FocusMode      = TargetFanOpen ? 4U : 0U;
         NeedAnimateFan = TRUE;
+      } else if (Hit == SHARKY_HIT_OTA && OtaIdx != 0xFFFFFFFFU) {
+        SharkyGlassRenderFanArea (&Fb, &Glass, &Layout, 256U, 0U, 3U, 255U);
+        ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.FanDirtyBounds);
+        gBS->Stall (28000);
+        ChosenReturnIdx = OtaIdx;
+        goto chosen;
       } else if (Hit == SHARKY_HIT_FASTBOOT && FastbootIdx != 0xFFFFFFFFU) {
         SharkyGlassRenderFanArea (&Fb, &Glass, &Layout, 256U, 0U, 1U, 255U);
         ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.FanDirtyBounds);
@@ -1767,7 +1834,7 @@ ShengShowDynamicBootMenu (
       Countdown = FALSE;
       if (Key.ScanCode == SCAN_UP || Key.ScanCode == SCAN_LEFT) {
         if (FanOpen) {
-          FocusMode = (FocusMode == 2U) ? 3U : ((FocusMode == 3U) ? 1U : 2U);
+          FocusMode = (FocusMode == 4U) ? 2U : ((FocusMode == 2U) ? 3U : ((FocusMode == 3U) ? 1U : 4U));
           NeedAnimateFan = TRUE;
         } else if (FocusMode == 1U) {
           FocusMode = 0U;
@@ -1784,7 +1851,7 @@ ShengShowDynamicBootMenu (
         }
       } else if (Key.ScanCode == SCAN_DOWN || Key.ScanCode == SCAN_RIGHT) {
         if (FanOpen) {
-          FocusMode = (FocusMode == 2U) ? 3U : ((FocusMode == 3U) ? 1U : 2U);
+          FocusMode = (FocusMode == 4U) ? 1U : ((FocusMode == 1U) ? 3U : ((FocusMode == 3U) ? 2U : 4U));
           NeedAnimateFan = TRUE;
         } else if (FocusMode == 1U) {
           FocusMode = 0U;
@@ -1810,9 +1877,12 @@ ShengShowDynamicBootMenu (
           goto chosen;
         } else if (FocusMode == 1U) {
           TargetFanOpen   = !FanOpen;
-          FocusMode       = TargetFanOpen ? 2U : 0U;
+          FocusMode       = TargetFanOpen ? 4U : 0U;
           NeedAnimateFan  = TRUE;
           NeedAnimateCard = TRUE;
+        } else if (FocusMode == 4U && OtaIdx != 0xFFFFFFFFU) {
+          ChosenReturnIdx = OtaIdx;
+          goto chosen;
         } else if (FocusMode == 2U && FastbootIdx != 0xFFFFFFFFU) {
           ChosenReturnIdx = FastbootIdx;
           goto chosen;
@@ -1839,7 +1909,7 @@ ShengShowDynamicBootMenu (
         }
         if (NeedAnimateFan) {
           FanProg = (UINT32)((INT32)FromFanProg + (INT32)(((INT64)((INT32)TargetFanP - (INT32)FromFanProg) * (INT64)T256) >> 8));
-          UINT32 FanSel = (FocusMode == 2U) ? 1U : ((FocusMode == 3U) ? 2U : 0U);
+          UINT32 FanSel = (FocusMode == 2U) ? 1U : ((FocusMode == 3U) ? 2U : ((FocusMode == 4U) ? 3U : 0U));
           SharkyGlassRenderFanArea (&Fb, &Glass, &Layout, FanProg, (FocusMode == 1U) ? 1U : 0U, FanSel, 255U);
           ShengPresentMenu (Gop, &Fb, UseBltOnly, &Layout.FanDirtyBounds);
         }
@@ -2158,7 +2228,7 @@ ShengTryBootFromAllFs (VOID)
   ShengProbeAndroidSlot (&AndroidDec, &AndroidOsVer, &HasEmbeddedMacOs);
   BOOLEAN HasAndroid = (AndroidDec != SharkySwitchNoAction);
   BOOLEAN HasMacOs   = ShengProbeMacOsSlot ();
-  UINT32  ReservedSlots = 2U + (HasAndroid ? 1U : 0U) + (HasMacOs ? 1U : 0U);
+  UINT32  ReservedSlots = 3U + (HasAndroid ? 1U : 0U) + (HasMacOs ? 1U : 0U);
   UINT32  MaxEfiItems = (SHARKY_MENU_MAX_ITEMS > ReservedSlots) ? (SHARKY_MENU_MAX_ITEMS - ReservedSlots) : 0U;
 
   BOOLEAN HasWin11 = FALSE;
@@ -2375,12 +2445,20 @@ ShengTryBootFromAllFs (VOID)
     SharkyCopyLabel (It->Label, sizeof (It->Label), "macOS 27.3");
   }
 
-  /* Always provide Recovery entry after all OS entries (misc BCB "boot-recovery" + PMK8550 SDAM0=1) */
+  /* Always provide OTA Install & Update entry in gear fan menu */
+  if (ItemCount < SHARKY_MENU_MAX_ITEMS) {
+    SHARKY_MENU_ITEM *It = &Items[ItemCount++];
+    ZeroMem (It, sizeof (*It));
+    It->Action = SharkyActionOta;
+    SharkyCopyLabel (It->Label, sizeof (It->Label), "OTA Update");
+  }
+
+  /* Always provide Rec OS 77 entry after all OS entries (misc BCB "boot-recovery" + PMK8550 SDAM0=1) */
   if (ItemCount < SHARKY_MENU_MAX_ITEMS) {
     SHARKY_MENU_ITEM *It = &Items[ItemCount++];
     ZeroMem (It, sizeof (*It));
     It->Action = SharkyActionRecovery;
-    SharkyCopyLabel (It->Label, sizeof (It->Label), "Recovery");
+    SharkyCopyLabel (It->Label, sizeof (It->Label), "Rec OS 77");
   }
 
   /* Always provide safe Fastboot entry (misc BCB "bootonce-bootloader") */
@@ -2430,6 +2508,11 @@ ShengTryBootFromAllFs (VOID)
     if (Handles != NULL) { FreePool (Handles); }
     ShengBootHyperOs ();
     return;
+  }
+  if (Chosen->Action == SharkyActionOta) {
+    if (Handles != NULL) { FreePool (Handles); }
+    ShengBcbReboot ("boot-ota");
+    for (;;) { gBS->Stall (1000000); }
   }
   if (Chosen->Action == SharkyActionRecovery) {
     if (Handles != NULL) { FreePool (Handles); }
